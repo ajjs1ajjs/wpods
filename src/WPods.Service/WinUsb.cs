@@ -25,8 +25,8 @@ internal sealed class Urb
     public int Packets;
     public uint StartFrame;
     public nint Overlapped;
-    /// <summary>Isochronous OUT already completed towards Windows before the device finished it.</summary>
-    public bool Early;
+    /// <summary>Control only: an HCI command that waits while <see cref="HciProxy.CallAudioHeld"/> is true.</summary>
+    public bool Held;
     /// <summary>The service's own ACL OUT packets (one L2CAP PDU, already fragmented); no RET goes to Windows.</summary>
     public bool Internal;
     public byte[][]? Fragments;
@@ -57,27 +57,25 @@ internal sealed unsafe partial class WinUsbDevice : IDisposable
 
     /// <summary>
     /// Opened on one function of a combined device: descriptors show only its interfaces, renumbered from 0 in WinUSB
-    /// order, as a plain Bluetooth device (class E0/01/01).
+    /// order, as a composite device with one Bluetooth function when it has several, else as a plain Bluetooth device.
     /// </summary>
     public bool IsFunction { get; private set; }
 
     // Function only: real interface number of each virtual one (index = virtual number = WinUSB interface order).
     private byte[] _realInterfaces = [];
 
-    /// <summary>The device's interface number for a virtual one (the same for a whole device).</summary>
-    public int RealInterface(int number) => IsFunction && number < _realInterfaces.Length ? _realInterfaces[number] : number;
-
     /// <summary>
-    /// String index of the serial given to an adapter without one. Not 0xEE: Windows reads that index on first
-    /// enumeration for a Microsoft OS descriptor, and anything else there fails the enumeration.
+    /// String index of the virtual adapter's serial. Not 0xEE: Windows reads that index on first enumeration for a
+    /// Microsoft OS descriptor, and anything else there fails the enumeration.
     /// </summary>
     public const byte SerialIndex = 0xE0;
 
     /// <summary>
-    /// Serial shown when the real adapter has none (else null). Windows then names the adapter by it, not by its
-    /// usbip-win2 port, so its devices, audio endpoints and their settings keep their IDs on any port.
+    /// The virtual adapter's serial, never the real one's: many models give every unit the same serial, and the real
+    /// adapter stays present with it. Windows names the adapter by it, not by its usbip-win2 port, so its devices,
+    /// audio endpoints and their settings keep their IDs on any port.
     /// </summary>
-    public string? Serial { get; private set; }
+    public string Serial { get; private set; } = "";
 
     public static WinUsbDevice Open(string path, bool function, string serial)
     {
@@ -137,11 +135,8 @@ internal sealed unsafe partial class WinUsbDevice : IDisposable
             {
                 BinaryPrimitives.WriteUInt16LittleEndian(dev.DeviceDescriptor.AsSpan(2), 0x0200);
             }
-            if (dev.DeviceDescriptor[16] == 0)
-            {
-                dev.DeviceDescriptor[16] = SerialIndex;
-                dev.Serial = serial;
-            }
+            dev.DeviceDescriptor[16] = SerialIndex;
+            dev.Serial = serial;
             dev.MapPipes();
             return dev;
         }
@@ -167,10 +162,11 @@ internal sealed unsafe partial class WinUsbDevice : IDisposable
         _realInterfaces = [.. numbers];
         byte[] c = ConfigDescriptor;
         var o = new List<byte>(c.AsSpan(0, Math.Min(9, c.Length)).ToArray());
-        // Preserve composite IAD layout when multiple interfaces exist so Windows loads usbccgp and exposes &MI_00
-        // (required by vendor filter drivers such as MediaTek mtkbtfilter.inf).
-        bool keepComposite = _realInterfaces.Length > 1;
-        if (keepComposite)
+        // usbccgp leaves the interface association out of a function's configuration: one of several interfaces gets a
+        // Bluetooth one back, so Windows enumerates it as composite with function MI_00 (as MediaTek's INF expects),
+        // and a renumbered one (Apple's MI_02) gets Windows' own driver.
+        bool composite = _realInterfaces.Length > 1;
+        if (composite)
         {
             o.AddRange([8, 0x0B, 0, (byte)_realInterfaces.Length, 0xE0, 0x01, 0x01, 0]);
         }
@@ -180,7 +176,7 @@ internal sealed unsafe partial class WinUsbDevice : IDisposable
             byte type = c[at + 1];
             if (type == 0x0B)
             {
-                continue; // interface association: rebuilt above when needed
+                continue;
             }
             if (type == 0x04)
             {
@@ -202,21 +198,20 @@ internal sealed unsafe partial class WinUsbDevice : IDisposable
         config[4] = (byte)_realInterfaces.Length;
         config[7] &= unchecked((byte)~0x20); // no remote wakeup over USB/IP
         ConfigDescriptor = config;
-        if (keepComposite)
+        if (composite)
         {
-            DeviceDescriptor[4] = 0xEF; // Miscellaneous / Common Class / IAD composite
+            DeviceDescriptor[4] = 0xEF; // miscellaneous / common class / interface association
             DeviceDescriptor[5] = 0x02;
-            DeviceDescriptor[6] = 0x01;
         }
         else
         {
             DeviceDescriptor[4] = 0xE0; // wireless controller / RF / Bluetooth programming interface
             DeviceDescriptor[5] = 0x01;
-            DeviceDescriptor[6] = 0x01;
         }
+        DeviceDescriptor[6] = 0x01;
         DeviceDescriptor[17] = 1;
         IsFunction = true;
-        Log.Info("usb", $"function of a combined device: interfaces {string.Join(",", _realInterfaces)} shown as 0..{_realInterfaces.Length - 1}{(keepComposite ? " (composite IAD)" : "")}");
+        Log.Info("usb", $"function of a combined device: interfaces {string.Join(",", _realInterfaces)} shown as 0..{_realInterfaces.Length - 1}{(composite ? ", composite" : "")}");
     }
 
     /// <summary>Win32 errors that mean the device is gone (unplugged, re-enumerated, or taken by another driver).</summary>
@@ -247,6 +242,36 @@ internal sealed unsafe partial class WinUsbDevice : IDisposable
         _pipes = map;
     }
 
+    /// <summary>The isochronous IN and OUT pipes of the interface's current alternate setting (0 when it has none).</summary>
+    public (byte In, byte Out) IsoPipes(int interfaceIndex)
+    {
+        byte input = 0;
+        byte output = 0;
+        byte* desc = stackalloc byte[9];
+        byte* info = stackalloc byte[12];
+        nint h = _interfaces[interfaceIndex];
+        if (!WinUsb_GetCurrentAlternateSetting(h, out byte alt) || !WinUsb_QueryInterfaceSettings(h, alt, desc))
+        {
+            return (0, 0);
+        }
+        for (byte p = 0; p < desc[4]; p++)
+        {
+            // WINUSB_PIPE_INFORMATION: PipeType u32 (1 = isochronous), PipeId u8.
+            if (WinUsb_QueryPipe(h, alt, p, info) && *(uint*)info == 1)
+            {
+                if ((info[4] & 0x80) != 0)
+                {
+                    input = info[4];
+                }
+                else
+                {
+                    output = info[4];
+                }
+            }
+        }
+        return (input, output);
+    }
+
     /// <summary>Maximum bytes per interval of <paramref name="pipe"/> in the interface's current alternate setting, 0 if none.</summary>
     public static int MaxBytesPerInterval(nint iface, byte pipe)
     {
@@ -267,23 +292,14 @@ internal sealed unsafe partial class WinUsbDevice : IDisposable
         return 0;
     }
 
+    /// <summary>
+    /// Sends a control request; one for an interface goes through that interface's handle, as WinUSB puts the handle's
+    /// interface number (the device's own) into wIndex.
+    /// </summary>
     public int Control(ulong setup, byte[] buffer, out uint got)
     {
-        nint iface = FirstInterface;
-        byte recipient = (byte)(setup & 0x1F);
-        if (recipient == 1)
-        {
-            byte targetIf = (byte)(setup >> 32);
-            int idx = IsFunction ? Array.IndexOf(_realInterfaces, targetIf) : targetIf;
-            if (idx >= 0 && idx < _interfaces.Count)
-            {
-                iface = _interfaces[idx];
-            }
-        }
-        else if (recipient == 2 && _pipes.TryGetValue((byte)(setup >> 32), out nint epIface))
-        {
-            iface = epIface;
-        }
+        byte target = (byte)(setup >> 32);
+        nint iface = (setup & 0x1F) == 1 && target < _interfaces.Count ? _interfaces[target] : FirstInterface;
         fixed (byte* b = buffer)
         {
             return WinUsb_ControlTransfer(iface, setup, b, (uint)buffer.Length, out got, 0) ? 0 : Marshal.GetLastPInvokeError();
@@ -411,16 +427,18 @@ internal sealed unsafe partial class WinUsbDevice : IDisposable
 
 /// <summary>
 /// One isochronous pipe (Bluetooth SCO for Hands-Free). URBs go to WinUSB at once, so several are in flight as on a real
-/// host controller; one thread completes them in order. Must be closed before the alternate setting changes.
+/// host controller, and one thread completes them in order. OUT URBs complete once the frames Windows scheduled them
+/// for have passed, as from a host controller: Windows paces call audio by those completions. Must be closed before the
+/// alternate setting changes.
 /// </summary>
 internal sealed unsafe partial class IsoPipe
 {
     private const int Slots = 64;
     private const int SlotSize = 4096;
     private const int MaxPackets = 256;
-    // Windows sends the next SCO OUT packet only after a completion, and the USB/IP round trip exceeds the 1 ms frame:
-    // OUT URBs complete early while at most OutDepth frames are queued in WinUSB, bounding added latency to OutDepth ms.
-    private const int OutDepth = 8;
+    // A first start frame further than this from the system time means frame numbers are not milliseconds since
+    // boot (another usbip-win2 version): OUT URBs then complete back to back instead.
+    private const long TimeFrameToleranceMs = 1000;
 
     private readonly WinUsbDevice _device;
     private readonly byte _pipe;
@@ -429,18 +447,25 @@ internal sealed unsafe partial class IsoPipe
     private readonly nint _descriptors;
     private readonly nint _registration;
     private readonly nint[] _overlapped = new nint[Slots];
-    private readonly BlockingCollection<(Urb Urb, int Slot)> _pending = new(Slots - 1);
-    private readonly Queue<Urb> _held = new();
+    private readonly BlockingCollection<(Urb Urb, int Slot, long End)> _pending = new(Slots - 1);
     private readonly Action<Urb, int, IsoResult?> _done;
     private readonly Thread _completer;
+    private readonly bool _continuousOut;
     private int _next;
     private long _urbs;
     private long _failed;
     private volatile bool _streaming;
+    private volatile bool _closing;
+    // Submit only: whether Windows' start frames are milliseconds since boot (null until the first OUT URB),
+    // and the frame after the last OUT URB.
+    private bool? _timeFrames;
+    private long _nextFrame;
 
-    public IsoPipe(WinUsbDevice device, nint iface, byte pipe, Action<Urb, int, IsoResult?> done)
+    /// <param name="continuousOut">OUT writes join the previous one (data in every frame) instead of each starting anew.</param>
+    public IsoPipe(WinUsbDevice device, nint iface, byte pipe, Action<Urb, int, IsoResult?> done, bool continuousOut = false)
     {
         _device = device;
+        _continuousOut = continuousOut;
         Interface = iface;
         _pipe = pipe;
         _done = done;
@@ -470,7 +495,7 @@ internal sealed unsafe partial class IsoPipe
 
     public nint Interface { get; }
 
-    /// <summary>Called only from the URB loop thread.</summary>
+    /// <summary>Called under RadioLink's iso lock (Windows' URBs and the service's own silence).</summary>
     public void Submit(Urb u)
     {
         int slot = _next;
@@ -488,12 +513,22 @@ internal sealed unsafe partial class IsoPipe
         *(long*)(ov + 8) = 0;
         u.Overlapped = ov;
         uint offset = (uint)(slot * SlotSize);
+        long end = 0;
         if (!u.In)
         {
             Marshal.Copy(u.Data, 0, _buffer + (int)offset, length);
         }
-        int error = Start(u, slot, offset, length, _streaming);
-        if (error != 0 && _streaming)
+        // The service's own silence completes towards nobody, so it never waits for a frame.
+        if (!u.In && !u.Internal)
+        {
+            end = FrameFor(u.StartFrame, NowFrame()) + u.Packets;
+            _nextFrame = end;
+        }
+        // Sparse OUT data (one SCO packet every few frames) starts each write at the next possible frame; IN and
+        // continuous OUT join the previous transfer.
+        bool continueStream = (u.In || _continuousOut) && _streaming;
+        int error = Start(u, slot, offset, length, continueStream);
+        if (error != 0 && continueStream)
         {
             // The stream ran dry (a gap): restart it at the next possible frame.
             error = Start(u, slot, offset, length, false);
@@ -507,14 +542,44 @@ internal sealed unsafe partial class IsoPipe
         }
         _streaming = true;
         u.Running = true;
-        _pending.Add((u, slot));
-        if (!u.In)
+        _pending.Add((u, slot, end));
+    }
+
+    // The frame an OUT URB runs in: the one Windows asked for while frame numbers are milliseconds since boot, else
+    // right after the previous URB, as a host controller places an ASAP transfer; never before now.
+    private long FrameFor(uint asked, long now)
+    {
+        // Frame numbers are 32-bit: take the one nearest to now.
+        long nearest = now + unchecked((int)(asked - (uint)now));
+        if (_timeFrames is null && asked != 0)
         {
-            lock (_held)
+            _timeFrames = Math.Abs(nearest - now) <= TimeFrameToleranceMs;
+            if (_timeFrames == false)
             {
-                _held.Enqueue(u);
-                DrainLocked();
+                Log.Warn("usb", $"iso pipe 0x{_pipe:X2}: start frame {asked} is not system time ({now} ms): URBs complete back to back");
             }
+        }
+        return _timeFrames == true && asked != 0 ? nearest : Math.Max(_nextFrame, now + 1);
+    }
+
+    /// <summary>The current USB frame number as usbip-win2 0.9.8.1 numbers frames: KeQueryInterruptTime() / 10000, ms since boot.</summary>
+    public static long NowFrame()
+    {
+        QueryInterruptTimePrecise(out ulong time);
+        return (long)(time / 10_000);
+    }
+
+    // Cut short while closing.
+    private void WaitForFrame(long frame)
+    {
+        while (!_closing)
+        {
+            long ms = frame - NowFrame();
+            if (ms <= 0)
+            {
+                return;
+            }
+            Thread.Sleep((int)Math.Min(ms, 50));
         }
     }
 
@@ -529,6 +594,7 @@ internal sealed unsafe partial class IsoPipe
     /// <summary>Aborts what is in flight, waits for the completions, then releases the buffer registration.</summary>
     public void Close()
     {
+        _closing = true;
         WinUsbDevice.Abort(Interface, _pipe);
         _pending.CompleteAdding();
         if (_completer.Join(2000))
@@ -549,17 +615,6 @@ internal sealed unsafe partial class IsoPipe
         return error == 997 /* ERROR_IO_PENDING */ ? 0 : error;
     }
 
-    // Caller holds _held.
-    private void DrainLocked()
-    {
-        while (_held.Count > 0 && _pending.Count <= OutDepth)
-        {
-            Urb h = _held.Dequeue();
-            h.Early = true;
-            _done(h, 0, OutResult(h));
-        }
-    }
-
     /// <summary>Result of an isochronous OUT transfer with every packet counted as sent.</summary>
     public static IsoResult OutResult(Urb u)
     {
@@ -573,39 +628,26 @@ internal sealed unsafe partial class IsoPipe
 
     private void Complete()
     {
-        foreach ((Urb u, int slot) in _pending.GetConsumingEnumerable())
+        foreach ((Urb u, int slot, long end) in _pending.GetConsumingEnumerable())
         {
             bool ok = WinUsb_GetOverlappedResult(Interface, u.Overlapped, out _, true);
             int error = ok ? 0 : Marshal.GetLastPInvokeError();
             u.Running = false;
-            if (!u.In)
-            {
-                lock (_held)
-                {
-                    DrainLocked();
-                }
-            }
             if (!ok)
             {
-                if (error != WinUsbDevice.ErrorAborted)
+                if (error != WinUsbDevice.ErrorAborted && ++_failed <= 3)
                 {
-                    _failed++;
+                    Log.Warn("usb", $"iso 0x{_pipe:X2} transfer failed, Win32 error {error}");
                 }
                 _streaming = false;
-                if (!u.Early)
-                {
-                    _done(u, error == WinUsbDevice.ErrorAborted ? UsbIp.ECONNRESET : UsbIp.EPROTO, null);
-                }
+                _done(u, error == WinUsbDevice.ErrorAborted ? UsbIp.ECONNRESET : UsbIp.EPROTO, null);
                 continue;
             }
             _urbs++;
-            if (u.Early)
-            {
-                continue;
-            }
             if (!u.In)
             {
-                _done(u, 0, OutResult(u));
+                WaitForFrame(end);
+                _done(u, 0, u.Internal ? null : OutResult(u));
                 continue;
             }
             int n = u.Packets;
@@ -640,6 +682,9 @@ internal sealed unsafe partial class IsoPipe
         NativeMemory.Free((void*)_buffer);
         NativeMemory.Free((void*)_descriptors);
     }
+
+    [LibraryImport("kernelbase.dll")]
+    private static partial void QueryInterruptTimePrecise(out ulong time);
 
     [LibraryImport("winusb.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -23,6 +23,22 @@ internal sealed class RadioLink : IDisposable
     private bool _callAudioEnded;
     private readonly HashSet<byte> _isoOpenFailed = [];
     private readonly Dictionary<byte, IsoPipe> _isoPipes = [];
+    // Under _isoLock, per alternate setting: whether Windows sent any call audio out, our silence packets so far, and
+    // the SCO packet header being parsed from the incoming stream.
+    private bool _windowsSendsOut;
+    private long _silencePackets;
+    private readonly byte[] _scoInHeader = new byte[3];
+    private int _scoInHave;
+    private int _scoInSkip;
+    private int _silenceSequence;
+    // mSBC frame of silence (57 bytes; ffmpeg sbc -msbc of 16 kHz zeros) and the H2 header's sequence bytes.
+    private static readonly byte[] MsbcSilence =
+    [
+        0xAD, 0x00, 0x00, 0xC5, 0x00, 0x00, 0x00, 0x00, 0x77, 0x6D, 0xB6, 0xDD, 0xDB, 0x6D, 0xB7, 0x76, 0xDB, 0x6D, 0xDD,
+        0xB6, 0xDB, 0x77, 0x6D, 0xB6, 0xDD, 0xDB, 0x6D, 0xB7, 0x76, 0xDB, 0x6D, 0xDD, 0xB6, 0xDB, 0x77, 0x6D, 0xB6, 0xDD,
+        0xDB, 0x6D, 0xB7, 0x76, 0xDB, 0x6D, 0xDD, 0xB6, 0xDB, 0x77, 0x6D, 0xB6, 0xDD, 0xDB, 0x6D, 0xB7, 0x76, 0xDB, 0x6C,
+    ];
+    private static readonly byte[] H2Sequence = [0x08, 0x38, 0xC8, 0xF8];
     private readonly byte _eventPipe;
     private readonly byte _aclIn;
     private readonly byte _aclOut;
@@ -43,6 +59,9 @@ internal sealed class RadioLink : IDisposable
     private long _configuredAt;
     private const long SetupMs = 30_000;
 
+    // MediaTek register requests were answered in place (logged once); control pipe worker only.
+    private bool _uhwLogged;
+
     /// <summary>
     /// Windows' driver reset the virtual adapter, so the real one must be reset too. Raised on the control pipe worker
     /// before the request is answered: handlers must return at once.
@@ -56,8 +75,10 @@ internal sealed class RadioLink : IDisposable
     public void Run()
     {
         _hci.SetSender(SendInternal);
+        _hci.SetCommandSender(SendOwnCommand);
         _hci.CallAudioEnded += OnCallAudioEnded;
         _hci.CallAudioStarted += OnCallAudioStarted;
+        _hci.VoiceLinkChanged += OnVoiceLinkChanged;
         try
         {
             Loop();
@@ -68,8 +89,10 @@ internal sealed class RadioLink : IDisposable
         }
         finally
         {
+            _hci.VoiceLinkChanged -= OnVoiceLinkChanged;
             _hci.CallAudioStarted -= OnCallAudioStarted;
             _hci.CallAudioEnded -= OnCallAudioEnded;
+            _hci.SetCommandSender(null);
             _hci.SetSender(null);
             Stop();
         }
@@ -77,26 +100,32 @@ internal sealed class RadioLink : IDisposable
 
     public void Dispose() => _client.Dispose();
 
-    // Interface 0 of a Bluetooth USB adapter: interrupt IN = HCI events, bulk IN/OUT = ACL data.
+    // The HCI interface is the first whose default setting has an interrupt IN (HCI events, the first one) and bulk IN
+    // and OUT pipes (ACL data): interface 0, or 2 on Apple adapters with keyboard and mouse interfaces first.
     private static (byte Events, byte AclIn, byte AclOut) FindHciPipes(byte[] c)
     {
-        byte events = 0x81;
-        byte aclIn = 0x82;
-        byte aclOut = 0x02;
-        bool inInterface0 = false;
+        byte events = 0;
+        byte aclIn = 0;
+        byte aclOut = 0;
+        bool inDefault = false;
         for (int at = 0; at + 2 <= c.Length && c[at] > 0; at += c[at])
         {
             if (c[at + 1] == 4 && at + 4 <= c.Length)
             {
-                inInterface0 = c[at + 2] == 0 && c[at + 3] == 0;
+                if (events != 0 && aclIn != 0 && aclOut != 0)
+                {
+                    break;
+                }
+                inDefault = c[at + 3] == 0;
+                events = aclIn = aclOut = 0;
             }
-            else if (c[at + 1] == 5 && inInterface0 && at + 4 <= c.Length)
+            else if (c[at + 1] == 5 && inDefault && at + 4 <= c.Length)
             {
                 byte address = c[at + 2];
                 int type = c[at + 3] & 3;
                 if (type == 3 && (address & 0x80) != 0)
                 {
-                    events = address;
+                    events = events == 0 ? address : events;
                 }
                 else if (type == 2 && (address & 0x80) != 0)
                 {
@@ -108,7 +137,7 @@ internal sealed class RadioLink : IDisposable
                 }
             }
         }
-        return (events, aclIn, aclOut);
+        return events != 0 && aclIn != 0 && aclOut != 0 ? (events, aclIn, aclOut) : ((byte)0x81, (byte)0x82, (byte)0x02);
     }
 
     private void Loop()
@@ -150,7 +179,9 @@ internal sealed class RadioLink : IDisposable
                 urb = new Urb { Seq = seq, Pipe = 0, In = dir == 1, Length = length, Data = withSetup };
                 if (header[40] == 0x20)
                 {
-                    _hci.OnCommand(data);
+                    _hci.RewriteCommand(withSetup.AsSpan(8));
+                    urb.Held = _hci.OnCommand(data);
+                    Interlocked.Increment(ref _commandsArrived);
                 }
             }
             else
@@ -158,6 +189,13 @@ internal sealed class RadioLink : IDisposable
                 urb = new Urb { Seq = seq, Pipe = pipe, In = dir == 1, Length = length, Data = data };
             }
             _live[seq] = urb;
+            if (ep == 0 && header[40] == 0x01 && header[41] == 0x0B)
+            {
+                // SET_INTERFACE runs here, before the iso URBs Windows sends right after it: queued behind other control
+                // transfers it would come too late, and the first call audio URBs would fail without bandwidth.
+                Execute(0, urb);
+                continue;
+            }
             Queue(urb.Pipe).Add(urb);
         }
     }
@@ -220,6 +258,39 @@ internal sealed class RadioLink : IDisposable
     // The service's own ACL packets join Windows' on the ACL OUT pipe, in order.
     private void SendInternal(Urb urb) => Queue(_aclOut).Add(urb);
 
+    // The service's own HCI command (opcode, length, parameters) goes through the control pipe worker, between Windows'.
+    private void SendOwnCommand(byte[] command)
+    {
+        var data = new byte[8 + command.Length];
+        data[0] = 0x20;
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(6), (ushort)command.Length);
+        command.CopyTo(data, 8);
+        Queue(0).Add(new Urb { Pipe = 0, Internal = true, Data = data, Length = (uint)command.Length });
+    }
+
+    // Windows' HCI commands that arrived, and those the control worker got to (sent or cancelled).
+    private long _commandsArrived;
+    private long _commandsRun;
+
+    // Waits (up to 1 s) for Windows' command at the controller to be answered, then sends ours; its events never reach
+    // Windows. One still queued behind ours is not waited for: Windows only sends it once its previous one was answered.
+    private void ExecuteOwnCommand(Urb u)
+    {
+        for (int i = 0; ((_hci.UnansweredMs > 0 && Interlocked.Read(ref _commandsArrived) == Interlocked.Read(ref _commandsRun)) || _hci.OwnCommandPending) && i < 50; i++)
+        {
+            Thread.Sleep(20);
+        }
+        ushort opcode = BinaryPrimitives.ReadUInt16LittleEndian(u.Data.AsSpan(8));
+        _hci.OwnCommandSent(opcode);
+        int error = _device.Control(BinaryPrimitives.ReadUInt64LittleEndian(u.Data), u.Data[8..], out _);
+        if (error != 0)
+        {
+            _hci.OwnCommandFailed(opcode);
+            NoteError(error);
+            Log.Warn("radio", $"own HCI command 0x{opcode:X4} not sent, Win32 error {error}");
+        }
+    }
+
     private BlockingCollection<Urb> Queue(byte pipe) => _queues.GetOrAdd(pipe, StartWorker);
 
     private BlockingCollection<Urb> StartWorker(byte pipe)
@@ -241,6 +312,9 @@ internal sealed class RadioLink : IDisposable
     private void Work(byte pipe, BlockingCollection<Urb> q)
     {
         var deferred = new Queue<Urb>();
+        // Own packets deferred since the last log line: at most one line a minute.
+        int deferrals = 0;
+        long deferralsSince = Environment.TickCount64;
         try
         {
             while (!q.IsCompleted)
@@ -250,16 +324,43 @@ internal sealed class RadioLink : IDisposable
                     FlushDeferred(deferred);
                     continue;
                 }
+                if (u.Internal && pipe == 0)
+                {
+                    ExecuteOwnCommand(u);
+                    continue;
+                }
                 if (u.Internal)
                 {
                     // Ours wait without blocking Windows' packets: while Windows is mid-PDU on the link, while the
                     // controller has no buffers, and behind earlier ones of ours.
                     if (deferred.Count > 0 || _hci.MustDefer((int)u.Seq) || !WriteInternal(u))
                     {
-                        Log.Info("acl", $"own ACL packet for 0x{u.Seq:X3} deferred ({deferred.Count} waiting)");
                         deferred.Enqueue(u);
+                        deferrals++;
+                        long elapsed = Environment.TickCount64 - deferralsSince;
+                        if (elapsed >= 60_000)
+                        {
+                            Log.Info("acl", $"{deferrals} own ACL packets deferred in the last {elapsed / 1000} s (Windows mid-PDU or no controller buffers)");
+                            deferrals = 0;
+                            deferralsSince = Environment.TickCount64;
+                        }
                     }
                     continue;
+                }
+                // Call audio setup waiting for the AirPods' mic to stop.
+                while (u.Held && _hci.CallAudioHeld())
+                {
+                    Thread.Sleep(20);
+                }
+                bool command = pipe == 0 && u.Data.Length > 8 && u.Data[0] == 0x20;
+                // One HCI command at a time: Windows' next one waits for our command's status.
+                for (int i = 0; command && _hci.OwnCommandPending && i < 100; i++)
+                {
+                    Thread.Sleep(20);
+                }
+                if (command)
+                {
+                    Interlocked.Increment(ref _commandsRun);
                 }
                 if (u.Cancelled)
                 {
@@ -362,21 +463,29 @@ internal sealed class RadioLink : IDisposable
         else
         {
             bool acl = pipe == _aclOut;
-            if (acl && !_hci.ReserveOut(u.Data, () => u.Cancelled))
+            if (acl && _hci.FilterWindowsAcl(u.Data))
+            {
+                // Held A2DP media or an AVDTP command answered by the proxy: completed as if sent.
+                got = (uint)u.Data.Length;
+            }
+            else if (acl && !_hci.ReserveOut(u.Data, () => u.Cancelled))
             {
                 u.Running = false;
                 _live.TryRemove(u.Seq, out _);
                 return;
             }
-            int error = _device.Write(iface, pipe, u.Data, out got);
-            if (error != 0)
+            else
             {
-                if (acl)
+                int error = _device.Write(iface, pipe, u.Data, out got);
+                if (error != 0)
                 {
-                    _hci.UnreserveOut(u.Data);
+                    if (acl)
+                    {
+                        _hci.UnreserveOut(u.Data);
+                    }
+                    NoteError(error);
+                    status = UsbIp.Errno(error);
                 }
-                NoteError(error);
-                status = UsbIp.Errno(error);
             }
         }
         u.Running = false;
@@ -500,6 +609,10 @@ internal sealed class RadioLink : IDisposable
                 // A new alternate setting: call audio may flow again, and open failures are worth one warning again.
                 _callAudioEnded = false;
                 _isoOpenFailed.Clear();
+                _windowsSendsOut = false;
+                _silencePackets = 0;
+                _scoInHave = 0;
+                _scoInSkip = 0;
             }
             int error = _device.SetAlternate(ifn, (byte)value);
             Log.Info("radio", $"SET_INTERFACE {ifn} alt {value}: {(error == 0 ? "ok" : $"Win32 error {error}")}");
@@ -515,40 +628,39 @@ internal sealed class RadioLink : IDisposable
             return (0, 0, []);
         }
         if (rt == 0x80 && req == 0x06 && ((value >> 8) == 1 || ((value >> 8) == 2 && _device.IsFunction)
-            || (value == (0x0300 | WinUsbDevice.SerialIndex) && _device.Serial is not null)))
+            || value == (0x0300 | WinUsbDevice.SerialIndex)))
         {
             // Device descriptor (with our serial index), a combined device's function configuration, our serial string.
             byte[] d = (value >> 8) switch
             {
                 1 => _device.DeviceDescriptor,
                 2 => _device.ConfigDescriptor,
-                _ => UsbIp.StringDescriptor(_device.Serial!),
+                _ => UsbIp.StringDescriptor(_device.Serial),
             };
             byte[] part = d[..Math.Min(d.Length, (int)u.Length)];
             return (0, (uint)part.Length, part);
         }
         ulong setup = BinaryPrimitives.ReadUInt64LittleEndian(sp);
-        if (_device.IsFunction && (rt & 0x1F) == 0x01)
-        {
-            // Interface requests: the virtual interface number becomes the device's own.
-            setup = (setup & ~0x000000FF00000000UL) | ((ulong)_device.RealInterface(index & 0xFF) << 32);
-        }
         byte[] buffer = u.In ? new byte[u.Length] : u.Data[8..];
-        if (!u.In && rt == 0x42 && req == 0x02)
+        if (u.Length == 4 && rt == (u.In ? 0xC2 : 0x42) && req == (u.In ? 0x01 : 0x02)
+            && !_device.TryGetPipeInterface((byte)index, out _))
         {
-            // WinUSB rejects bmRequestType=0x42 (Endpoint recipient) when wIndex is a 16-bit register address rather than
-            // an open endpoint (e.g. MediaTek MTK_EP_RST_OPT 0x74011890), and rewriting to 0x40 stalls the chip.
-            Log.Info("radio", $"control rt=0x{rt:X2} req=0x{req:X2} v=0x{value:X4} i=0x{index:X4} data={Convert.ToHexString(buffer)}: acknowledged");
-            return (0, (uint)buffer.Length, []);
-        }
-        if (u.In && rt == 0xC2 && req == 0x01)
-        {
-            // MediaTek UHW register read via 0xC2/0x01 hangs on WinUSB; translate to 0xC0/0x63 which reads the same
-            // 32-bit register address (wValue:wIndex) cleanly via WinUSB.
-            setup = (setup & ~0xFFFFUL) | 0x63C0UL;
+            // MediaTek register read/write over the USB hardware path (address in wValue:wIndex), sent to an endpoint
+            // that does not exist, which WinUSB refuses for most addresses: writes are dropped, reads use the plain
+            // register read of the same address.
+            if (!_uhwLogged)
+            {
+                _uhwLogged = true;
+                Log.Info("radio", "MediaTek register requests: writes are dropped, reads use 0x63");
+            }
+            if (!u.In)
+            {
+                return (0, u.Length, []);
+            }
+            setup = (setup & ~0xFFFFUL) | 0x63C0;
         }
         int e = _device.Control(setup, buffer, out uint got);
-        if (e != 0 && rt == 0x80 && req == 0x06 && value == 0x0300 && _device.Serial is not null)
+        if (e != 0 && rt == 0x80 && req == 0x06 && value == 0x0300)
         {
             // An adapter without any strings has no language list either; ours (English) makes the serial readable.
             byte[] part = UsbIp.EnglishLanguages[..Math.Min(4, (int)u.Length)];
@@ -582,33 +694,137 @@ internal sealed class RadioLink : IDisposable
                 RetIso(u, 0, IsoPipe.OutResult(u));
                 return;
             }
-            if (!_isoPipes.TryGetValue(u.Pipe, out IsoPipe? ip) && _device.TryGetPipeInterface(u.Pipe, out nint iface))
-            {
-                try
-                {
-                    ip = new IsoPipe(_device, iface, u.Pipe, RetIso);
-                    _isoPipes[u.Pipe] = ip;
-                }
-                catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
-                {
-                    // Once per pipe and alternate setting: Windows keeps submitting until it selects one with bandwidth.
-                    if (_isoOpenFailed.Add(u.Pipe))
-                    {
-                        Log.Warn("radio", $"iso pipe 0x{u.Pipe:X2} open failed: {e.Message}");
-                    }
-                }
-            }
-            if (ip is null)
+            if (OpenIsoPipeLocked(u.Pipe) is not { } ip)
             {
                 RetIso(u, UsbIp.EPIPE, null);
                 return;
+            }
+            if (!u.In && !_windowsSendsOut)
+            {
+                _windowsSendsOut = true;
+                Log.Info("radio", $"call audio: Windows sends outgoing audio{(_silencePackets > 0 ? $" (after {_silencePackets} silence packets of ours)" : "")}");
             }
             ip.Submit(u);
         }
     }
 
+    // The open pipe, else opened now; null when the interface's current setting has none or no bandwidth for it.
+    private IsoPipe? OpenIsoPipeLocked(byte pipe)
+    {
+        if (_isoPipes.TryGetValue(pipe, out IsoPipe? ip) || !_device.TryGetPipeInterface(pipe, out nint iface))
+        {
+            return ip;
+        }
+        try
+        {
+            ip = new IsoPipe(_device, iface, pipe, RetIso);
+            _isoPipes[pipe] = ip;
+            return ip;
+        }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            // Once per pipe and alternate setting: Windows keeps submitting until it selects one with bandwidth.
+            if (_isoOpenFailed.Add(pipe))
+            {
+                Log.Warn("radio", $"iso pipe 0x{pipe:X2} open failed: {e.Message}");
+            }
+            return null;
+        }
+    }
+
+    // While a call audio link is up and Windows sends nothing out (only recording, nothing playing), the AirPods hang up
+    // after ~3 s. Each SCO packet that comes in is answered with a silent one of the same size until Windows sends.
+    private void FeedSilence(Urb inUrb, IsoResult result)
+    {
+        if (_windowsSendsOut || !_isoLock.TryEnter())
+        {
+            return;
+        }
+        try
+        {
+            if (_windowsSendsOut || _callAudioEnded)
+            {
+                return;
+            }
+            var silence = new List<byte>();
+            int count = 0;
+            for (int i = 0; i < inUrb.Packets; i++)
+            {
+                if (result.Status[i] != 0)
+                {
+                    continue;
+                }
+                for (int b = result.Offsets[i]; b < result.Offsets[i] + result.Actual[i]; b++)
+                {
+                    if (_scoInSkip > 0)
+                    {
+                        _scoInSkip--;
+                        continue;
+                    }
+                    _scoInHeader[_scoInHave++] = result.Data[b];
+                    if (_scoInHave < 3)
+                    {
+                        continue;
+                    }
+                    _scoInHave = 0;
+                    int length = _scoInHeader[2];
+                    _scoInSkip = length;
+                    // Same handle (flags cleared) and length as the packet that came in.
+                    silence.Add(_scoInHeader[0]);
+                    silence.Add((byte)(_scoInHeader[1] & 0x0F));
+                    silence.Add((byte)length);
+                    silence.AddRange(SilencePayload(length, result.Data.AsSpan(b + 1)));
+                    count++;
+                }
+            }
+            if (count == 0)
+            {
+                return;
+            }
+            byte outPipe = (byte)(inUrb.Pipe & 0x7F);
+            if (OpenIsoPipeLocked(outPipe) is not { } ip)
+            {
+                return;
+            }
+            if (_silencePackets == 0)
+            {
+                Log.Info("radio", "call audio: Windows sends nothing out, sending silence until it does");
+            }
+            _silencePackets += count;
+            ip.Submit(new Urb { Pipe = outPipe, In = false, Internal = true, Data = [.. silence], Packets = count });
+        }
+        finally
+        {
+            _isoLock.Exit();
+        }
+    }
+
+    // Silence for one SCO payload: an mSBC frame of silence when the call carries mSBC (the AirPods' packets start with
+    // the H2 header), else zero PCM.
+    private byte[] SilencePayload(int length, ReadOnlySpan<byte> incoming)
+    {
+        var payload = new byte[length];
+        bool msbc = length >= 2 + MsbcSilence.Length && incoming.Length >= 3 && incoming[0] == 0x01 && (incoming[1] & 0x0F) == 0x08 && incoming[2] == 0xAD;
+        if (msbc)
+        {
+            payload[0] = 0x01;
+            payload[1] = H2Sequence[_silenceSequence];
+            _silenceSequence = (_silenceSequence + 1) % H2Sequence.Length;
+            MsbcSilence.CopyTo(payload, 2);
+        }
+        return payload;
+    }
+
     private void RetIso(Urb u, int status, IsoResult? result)
     {
+        if (u.Internal)
+        {
+            if (u.In)
+            {
+                OnVoiceIso(u, status, result);
+            }
+            return;
+        }
         _live.TryRemove(u.Seq, out _);
         if (u.Cancelled)
         {
@@ -621,6 +837,10 @@ internal sealed class RadioLink : IDisposable
         catch (Exception e) when (e is IOException or ObjectDisposedException)
         {
             // The connection is ending; the URB loop reports it.
+        }
+        if (u.In && status == 0 && result is { } r)
+        {
+            FeedSilence(u, r);
         }
     }
 
@@ -658,6 +878,294 @@ internal sealed class RadioLink : IDisposable
         }
     }
 
+    // HD voice: our own voice link streams on the call audio interface while Windows has none. Each SCO packet in is
+    // answered with one out, keeping the controller's rate and timing; 2-frame IN URBs space sparse transparent packets
+    // evenly, while CVSD's PCM fills every frame in one continuous OUT stream.
+    private const int TransparentUrbs = 8;
+    private const int TransparentFrames = 2;
+    private const int CvsdUrbs = 8;
+    private const int CvsdFrames = 8;
+    // CVSD's SCO packets carry 48 bytes of PCM (3 frames with the header); the OUT stream starts that many ahead.
+    private const byte CvsdPacketBytes = 48;
+    private const int CvsdLeadPackets = 4;
+    // Failed IN URBs in a row after which the voice stream gives up.
+    private const int MaxVoiceFailures = 20;
+    private VoiceLinkInfo? _voice;
+    // The proxy's latest link (any thread); the session ended (under _isoLock); the interface our link streams on.
+    private VoiceLinkInfo? _voiceWanted;
+    private bool _voiceClosed;
+    private int _voiceInterface = 1;
+    private IsoPipe? _voiceIn;
+    private IsoPipe? _voiceOut;
+    // Iso completion thread of _voiceIn only: the SCO packet being parsed, failed IN URBs in a row.
+    private readonly byte[] _voiceHeader = new byte[3];
+    private int _voiceHeaderHave;
+    private readonly byte[] _voicePacket = new byte[255];
+    private int _voicePacketHave;
+    private int _voiceRemaining;
+    private int _voiceFailures;
+    // CVSD: the OUT stream's lead of silence goes with its first write (set under _isoLock).
+    private bool _voiceLeadDue;
+    // Per voice link: SCO packets by packet status flag (0 good, 1 possibly invalid, 2 no data, 3 partly lost) and bytes.
+    private readonly long[] _voiceStatus = new long[4];
+    private long _voiceBytes;
+
+    // Pool items may run out of order: each applies the latest wanted link, so a late start never revives one that ended.
+    private void OnVoiceLinkChanged(VoiceLinkInfo? info)
+    {
+        Volatile.Write(ref _voiceWanted, info);
+        ThreadPool.QueueUserWorkItem(static s => ((RadioLink)s!).ApplyVoiceLink(), this);
+    }
+
+    private void ApplyVoiceLink()
+    {
+        VoiceLinkInfo? info;
+        IsoPipe? input;
+        IsoPipe? output;
+        lock (_isoLock)
+        {
+            info = Volatile.Read(ref _voiceWanted);
+            if (_voiceClosed || ReferenceEquals(info, _voice))
+            {
+                return;
+            }
+            (input, output) = (_voiceIn, _voiceOut);
+            _voice = null;
+            _voiceIn = null;
+            _voiceOut = null;
+        }
+        // Closed outside the lock: their completer may wait for the proxy's lock, whose holder may wait for this one.
+        input?.Close();
+        output?.Close();
+        lock (_isoLock)
+        {
+            if (_voiceClosed || _voice is not null)
+            {
+                return;
+            }
+            if (info is null || !ReferenceEquals(Volatile.Read(ref _voiceWanted), info))
+            {
+                _device.SetAlternate(_voiceInterface, 0);
+                Log.Info("radio", $"voice link stopped: interface {_voiceInterface} alt 0; {_voiceBytes} bytes in, SCO packets by status {string.Join("/", _voiceStatus)}");
+                return;
+            }
+            StartVoiceLocked(info);
+        }
+    }
+
+    private void StartVoiceLocked(VoiceLinkInfo info)
+    {
+        int index = CallAudioInterface();
+        if (index >= _device.Interfaces.Count)
+        {
+            Log.Warn("radio", "voice link: the adapter has no call audio interface");
+            return;
+        }
+        _voiceInterface = index;
+        nint iface = _device.Interfaces[index];
+        CloseIso(iface);
+        // Transparent data as Windows streams mSBC (alt 6, else 1); 16-bit PCM for one CVSD link: alt 2.
+        byte alt = info.Transparent ? (byte)6 : (byte)2;
+        int error = _device.SetAlternate(index, alt);
+        // Right after a previous voice link WinUSB may still report the interface busy for a moment.
+        for (int i = 0; error == 170 && i < 10; i++)
+        {
+            Thread.Sleep(200);
+            error = _device.SetAlternate(index, alt);
+        }
+        if (error != 0 && info.Transparent)
+        {
+            alt = 1;
+            error = _device.SetAlternate(index, alt);
+        }
+        (byte inPipe, byte outPipe) = error == 0 ? _device.IsoPipes(index) : ((byte)0, (byte)0);
+        if (inPipe == 0 || outPipe == 0)
+        {
+            Log.Warn("radio", $"voice link: interface {index} alt {alt} not usable (Win32 error {error})");
+            if (error == 0)
+            {
+                _device.SetAlternate(index, 0);
+            }
+            return;
+        }
+        try
+        {
+            _voiceIn = new IsoPipe(_device, iface, inPipe, RetIso);
+            _voiceOut = new IsoPipe(_device, iface, outPipe, RetIso, continuousOut: !info.Transparent);
+        }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            Log.Warn("radio", $"voice link: iso pipes not opened: {e.Message}");
+            StopVoiceLocked();
+            _device.SetAlternate(index, 0);
+            return;
+        }
+        _voice = info;
+        DropVoicePacket();
+        _voiceFailures = 0;
+        Array.Clear(_voiceStatus);
+        _voiceBytes = 0;
+        _voiceLeadDue = !info.Transparent;
+        Log.Info("radio", $"voice link 0x{info.Handle:X3}: interface {index} alt {alt}, pipes 0x{inPipe:X2}/0x{outPipe:X2}");
+        for (int i = 0; i < (info.Transparent ? TransparentUrbs : CvsdUrbs); i++)
+        {
+            _voiceIn.Submit(new Urb { Pipe = inPipe, In = true, Internal = true, Packets = info.Transparent ? TransparentFrames : CvsdFrames });
+        }
+    }
+
+    // CVSD's PCM fills every frame: the OUT stream's first write starts with CvsdLeadPackets of silence, so each later
+    // completion's packets join it before it runs dry.
+    private void AddCvsdLead(List<byte> downlink, int handle)
+    {
+        var lead = new byte[CvsdLeadPackets * (3 + CvsdPacketBytes)];
+        for (int at = 0; at < lead.Length; at += 3 + CvsdPacketBytes)
+        {
+            lead[at] = (byte)handle;
+            lead[at + 1] = (byte)(handle >> 8);
+            lead[at + 2] = CvsdPacketBytes;
+        }
+        downlink.InsertRange(0, lead);
+    }
+
+    // Call audio is the interface after the HCI one: 1, or 3 on Apple adapters with keyboard and mouse first.
+    private int CallAudioInterface()
+    {
+        if (_device.TryGetPipeInterface(_aclIn, out nint hci))
+        {
+            for (int i = 0; i < _device.Interfaces.Count; i++)
+            {
+                if (_device.Interfaces[i] == hci)
+                {
+                    return i + 1;
+                }
+            }
+        }
+        return 1;
+    }
+
+    private void StopVoiceLocked()
+    {
+        _voice = null;
+        _voiceIn?.Close();
+        _voiceOut?.Close();
+        _voiceIn = null;
+        _voiceOut = null;
+    }
+
+    // Lost data: the SCO packet being parsed is dropped and the next one starts anew.
+    private void DropVoicePacket()
+    {
+        _voiceHeaderHave = 0;
+        _voicePacketHave = 0;
+        _voiceRemaining = 0;
+    }
+
+    // Our IN URB completed: its SCO payloads go to the proxy, one OUT packet per SCO packet in goes out, and the URB is
+    // resubmitted (also after a failure, unless they keep failing).
+    private void OnVoiceIso(Urb u, int status, IsoResult? result)
+    {
+        VoiceLinkInfo? voice = Volatile.Read(ref _voice);
+        if (voice is null || status == UsbIp.ECONNRESET)
+        {
+            return;
+        }
+        var uplink = new List<byte>();
+        var downlink = new List<byte>();
+        int count = 0;
+        if (status == 0 && result is { } r)
+        {
+            _voiceFailures = 0;
+            for (int i = 0; i < u.Packets; i++)
+            {
+                if (r.Status[i] != 0)
+                {
+                    DropVoicePacket();
+                    continue;
+                }
+                for (int b = r.Offsets[i]; b < r.Offsets[i] + r.Actual[i]; b++)
+                {
+                    if (_voiceRemaining > 0)
+                    {
+                        _voicePacket[_voicePacketHave++] = r.Data[b];
+                        if (--_voiceRemaining == 0)
+                        {
+                            uplink.AddRange(_voicePacket.AsSpan(0, _voicePacketHave));
+                            _voicePacketHave = 0;
+                        }
+                        continue;
+                    }
+                    _voiceHeader[_voiceHeaderHave++] = r.Data[b];
+                    if (_voiceHeaderHave < 3)
+                    {
+                        continue;
+                    }
+                    _voiceHeaderHave = 0;
+                    if ((_voiceHeader[0] | ((_voiceHeader[1] & 0x0F) << 8)) != voice.Handle)
+                    {
+                        // Out of step after lost data: SCO packets start on a frame, so the rest of this one is skipped.
+                        break;
+                    }
+                    _voiceRemaining = _voiceHeader[2];
+                    _voiceStatus[(_voiceHeader[1] >> 4) & 3]++;
+                    _voiceBytes += _voiceRemaining;
+                    // Transparent data goes out in the link's packets; 16-bit PCM (CVSD) in the controller's own size.
+                    byte[] payload = _hci.TakeVoiceOut(voice.Transparent ? voice.TxLength : _voiceRemaining);
+                    downlink.Add((byte)voice.Handle);
+                    downlink.Add((byte)(voice.Handle >> 8));
+                    downlink.Add((byte)payload.Length);
+                    downlink.AddRange(payload);
+                    count++;
+                }
+            }
+        }
+        else
+        {
+            DropVoicePacket();
+            if (++_voiceFailures >= MaxVoiceFailures)
+            {
+                if (_voiceFailures == MaxVoiceFailures)
+                {
+                    Log.Warn("radio", $"voice link: {MaxVoiceFailures} IN transfers failed in a row, the voice stream stops");
+                }
+                return;
+            }
+        }
+        if (uplink.Count > 0)
+        {
+            _hci.OnVoiceIn(voice.Handle, [.. uplink]);
+        }
+        // StopVoice holds the lock while it closes the pipes and waits for this thread: give up once the link is gone.
+        while (!_isoLock.TryEnter(5))
+        {
+            if (Volatile.Read(ref _voice) != voice)
+            {
+                return;
+            }
+        }
+        try
+        {
+            if (_voice != voice || _voiceIn is not { } inPipe)
+            {
+                return;
+            }
+            if (count > 0 && _voiceOut is { } outPipe)
+            {
+                if (_voiceLeadDue)
+                {
+                    _voiceLeadDue = false;
+                    AddCvsdLead(downlink, voice.Handle);
+                    count += CvsdLeadPackets;
+                }
+                outPipe.Submit(new Urb { Pipe = (byte)(u.Pipe & 0x7F), In = false, Internal = true, Data = [.. downlink], Packets = count });
+            }
+            inPipe.Submit(new Urb { Pipe = u.Pipe, In = true, Internal = true, Packets = u.Packets });
+        }
+        finally
+        {
+            _isoLock.Exit();
+        }
+    }
+
     // Iso pipes of one interface close before its alternate setting changes (their buffers belong to the old setting).
     private void CloseIso(nint iface)
     {
@@ -679,6 +1187,8 @@ internal sealed class RadioLink : IDisposable
         _client.Dispose();
         lock (_isoLock)
         {
+            _voiceClosed = true;
+            StopVoiceLocked();
             foreach (IsoPipe ip in _isoPipes.Values)
             {
                 ip.Close();

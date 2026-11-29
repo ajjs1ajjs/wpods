@@ -1,15 +1,17 @@
+<!-- release: v0.4.4 -->
 <p align="center"><img src="docs/logo.png" width="128" alt="WPods logo"></p>
 
 <h1 align="center">WPods</h1>
 
-<p align="center">A free, open-source app that brings your AirPods' features to Windows 11.<br>
-<sub>Independent fork of <a href="https://github.com/FPNDev/wpods">FPNDev/wpods</a> (GPL-3.0), modified and released from <a href="https://github.com/ajjs1ajjs/wpods">ajjs1ajjs/wpods</a> (2026-11-18).</sub></p>
+<p align="center">A free, open-source app that brings your AirPods' features to Windows 10 and 11.<br>
+<sub>Independent fork of <a href="https://github.com/FPNDev/wpods">FPNDev/wpods</a> (GPL-3.0), synced with upstream and released from <a href="https://github.com/ajjs1ajjs/wpods">ajjs1ajjs/wpods</a> (2026-11-29).</sub></p>
 
 <div align="center">
 
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/ajjs1ajjs/wpods)](https://github.com/ajjs1ajjs/wpods/releases/latest)
-![Windows 11 x64](https://img.shields.io/badge/Windows%2011-x64-0078D4)
+![Windows 10/11 x64](https://img.shields.io/badge/Windows%2010%2F11-x64-0078D4)
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20WPods-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/fpndev)
 
 </div>
 
@@ -25,7 +27,8 @@
   <a href="#before-you-install"><b>Before you install</b></a> |
   <a href="#install"><b>Install</b></a> |
   <a href="#uninstall"><b>Uninstall</b></a> |
-  <a href="#help-and-feedback"><b>Help</b></a>
+  <a href="#help-and-feedback"><b>Help</b></a> |
+  <a href="#support-wpods"><b>Support</b></a>
 </p>
 
 ## Preview
@@ -43,12 +46,15 @@
 ## Why WPods
 
 - **Free and open source.** GPL-3.0, no drivers of its own. No trial, no subscription.
-- **Stereo sound while the mic is on.** Your AirPods mic shows up in Windows as `Headset (A2DP, <AirPods name>)`, for example "Headset (A2DP, AirPods Pro)". Music and game audio stay stereo instead of dropping to the low-quality hands-free mode.
+- **Stereo sound while the mic is on.** Your AirPods mic shows up in Windows as `Headset (A2DP, <AirPods name>)`, for example "Headset (A2DP, AirPods Pro)". Music and game audio stay stereo instead of dropping to the low-quality hands-free mode. Works on AirPods 4, AirPods 4 (ANC), AirPods 5, AirPods Pro 2 and Pro 3, and AirPods Max 2; older models send their mic only in hands-free mode (see [Supported AirPods](#supported-airpods)).
+- **HD voice for older AirPods (experimental).** AirPods without the stereo mic get their mic through WPods, in the best voice codec the AirPods and your Bluetooth adapter manage, with mic modes and voice enhancement. Sound turns mono while an app uses the mic. Turn it on per pair in Windows settings.
 - **Mic modes you can tune.** Standard, Voice Isolation and Wide Spectrum, each with a choice of noise-suppression models that run locally on your PC. Over a dozen models, plus Raw (no processing). Every model shows how heavy it is.
 - **Voice enhancement.** Make your voice clearer and more even for calls.
 - **Full AirPods controls.** Noise control with Adaptive, conversation awareness with an adjustable "Lower media to" level, Personalized Volume, Hearing Aid and Media Assist, heart rate on AirPods Pro 3, press speed, press-and-hold settings, tone volume and more.
 - **Nearby popup, like on iPhone.** When your AirPods are near and connected to another device, WPods shows them with their battery. One click to connect. Works with several pairs.
-- **Low audio latency mode** for games and calls.
+- **Hotkeys that work anywhere.** Switch noise control and mic modes, connect or disconnect, or turn the mixer, low latency, Hearing Aid and more on and off, without leaving your game or call.
+- **Mixer.** Hear your own mic or any other audio device in your AirPods, each at its own volume, on top of everything else.
+- **Low latency for sound and mic** for games and calls. Each keeps its side awake: game sounds don't arrive late, and your voice comes through the moment you start talking.
 - **One installer does it all.** It installs .NET and WebView2 if missing, plus WPods' background service and usbip-win2. Works with Secure Boot on.
 - **Looks at home on Windows.** Light, Dark or Auto theme and your Windows accent color. 45 languages.
 
@@ -117,16 +123,46 @@ Features show only when your AirPods model supports them. See [Supported AirPods
 
 For each pair (while connected):
 
-- **Disable Hands-Free mode** keeps audio stereo. The mic comes through WPods instead. If you leave Hands-Free mode on, an app that uses the Hands-Free mic takes over the AirPods mic, and `Headset (A2DP, <AirPods name>)` goes quiet until that app stops using it.
-- **Low audio latency** gives less delay for games and calls. It keeps your AirPods awake and may use more battery.
+- **Disable Hands-Free mode** keeps audio stereo. The mic comes through WPods instead. If you leave Hands-Free mode on, an app that uses the Hands-Free mic takes over the AirPods mic, and `Headset (A2DP, <AirPods name>)` goes quiet until that app stops using it. On AirPods without the stereo mic, Hands-Free mode stays on by default, as it is their only mic.
+- **Low audio latency** keeps your AirPods' sound awake, so sounds play right away. It may use more battery.
+- **Low mic latency** keeps the AirPods mic awake, so your mic is live the moment an app opens it. It shows when the mic comes through WPods. With HD voice, it keeps the voice link up, so sound stays mono the whole time. It may use more battery.
+- **HD voice (experimental)**, for AirPods without the stereo mic: WPods takes over Hands-Free for the pair and brings its mic to `Headset (HD, <AirPods name>)` in the best voice codec the AirPods and your Bluetooth adapter manage (at least Windows' own Hands-Free quality), with mic modes and voice enhancement. Sound turns mono while an app uses the mic. Off by default.
 
 For the app:
 
 - Mic modes: turn modes on or off and pick a model for each.
+- Mixer and Hotkeys (see below).
 - Start with Windows (opens in the tray when you sign in).
 - Theme: Light, Dark or Auto (Auto follows Windows).
 - Language.
 - Use Windows accent color.
+
+### Mixer
+
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mixer-dark.png"><img src="docs/screenshots/mixer-light.png" width="360" alt="WPods mixer page"></picture></p>
+
+- Hear your AirPods mic, another microphone or any other output in your AirPods, on top of Windows audio. Handy for checking how you sound, or for listening to a second device.
+- Tick a device to add it and set its own volume.
+- "Play ticked devices" turns them all off at once and keeps your picks for next time.
+
+### Hotkeys
+
+<details>
+<summary>See the full hotkeys screen</summary>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hotkeys-dark.png"><img src="docs/screenshots/hotkeys-light.png" width="360" alt="WPods hotkeys page"></picture></p>
+</details>
+
+- Set your own keys in WPods' Windows settings page > Hotkeys. They work in any app, even when WPods is in the tray.
+- **Noise control:** next mode (the same modes as press and hold) or a key per mode. Press a mode's key again to go back to the mode you had before.
+- **Mic mode:** next mode (the modes you turned on) or a key per mode.
+- **Turn on / Turn off:** Mixer, Low audio latency, Low mic latency, Hands-Free mode, Conversation awareness, Hearing Aid and Media Assist. Give both the same key to switch with one press.
+- **Connect / Disconnect:** connects your last used AirPods or disconnects the connected ones. Give both the same key to switch with one press.
+- **Show or hide WPods.**
+- Ready to use: **Win+Alt+N** switches noise control, **Win+Alt+V** switches mic modes and **Win+Alt+L** turns low mic latency on and off. Change or remove them any time.
+- Click a key to change it, press Esc to cancel, and Backspace or the trash button to remove it. WPods warns you when two actions clash on one key, or when another app already uses it.
+- A small notification shows each change. Mic modes and on/off switches also play a short sound. If you don't like it - turn the sounds off on the Hotkeys page.
+
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notification-dark.png"><img src="docs/screenshots/notification-light.png" width="300" alt="WPods hotkey notification"></picture></p>
 
 ### Tray and nearby popup
 
@@ -137,7 +173,7 @@ For the app:
 
 ### First run
 
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/first-run-dark.png"><img src="docs/screenshots/first-run-light.png" width="360" alt="WPods welcome screen"></picture></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/first-run-dark.png?v=0.4.0"><img src="docs/screenshots/first-run-light.png?v=0.4.0" width="360" alt="WPods welcome screen"></picture></p>
 
 On first launch, WPods shows a short welcome with the terms and a note that it isn't made by Apple. You can find the legal page in the app at any time.
 
@@ -150,53 +186,75 @@ Supports AirPods (1st, 2nd and 3rd gen), AirPods 4 and 4 (ANC), AirPods 5, AirPo
 - Hearing Aid and Media Assist work on AirPods Pro 2 and AirPods Pro 3.
 - AirPods (1st gen) and AirPods (2nd gen) also support the microphone side setting.
 - AirPods Max use head detection.
+- The stereo mic (`Headset (A2DP, <AirPods name>)`), mic modes and voice enhancement work on AirPods 4, AirPods 4 (ANC), AirPods 5, AirPods Pro 2, Pro 3 and AirPods Max 2. AirPods (1st, 2nd and 3rd gen), AirPods Pro (1st gen) and AirPods Max (1st gen) can't send their mic in stereo: it works through Windows' Hands-Free mode, or through WPods with HD voice (experimental), and sound turns mono while an app uses it.
+
+## Support WPods
+
+WPods is free and stays free. If it's useful to you, you can support it on [Ko-fi](https://ko-fi.com/fpndev).
+
+Donations buy test hardware first. A few models run different chips and firmware, and they are the ones with the most open issues, such as codecs like AAC-ELD. Fixing those needs the real hardware. They're funded one at a time, in this order:
+
+| #   | Model                 | Status      |
+| --- | --------------------- | ----------- |
+| 1   | AirPods (1st gen)     | Funding now |
+| 2   | AirPods (2nd gen)     | Queued      |
+| 3   | AirPods 5             | Queued      |
+| 4   | AirPods Max (1st gen) | Queued      |
+| 5   | AirPods Max 2         | Queued      |
+
+The current goal and its progress are on the Ko-fi page. Anything over a goal carries over to the next model, and once all five are bought, donations go to general development. Every purchase is posted with its receipt in [Funding: test AirPods and receipts](https://github.com/FPNDev/wpods/discussions/5), along with a monthly summary of donations.
+
+I'll buy these models myself either way - I want no one to feel obliged to donate - I am committed to supporting WPods. Donations just get them here sooner, which makes WPods better for everyone. And if you just want to use WPods, enjoy it: that's what it's for.
 
 ## How WPods compares
 
 There are other projects for AirPods on Windows and beyond. Here is how they line up.
 
-| Feature                                    | WPods        | [NTPods](https://github.com/arctumn/ntpods) (arctumn) | [NTPods](https://github.com/Ripthulhu/ntpods) (Ripthulhu fork) | [LibrePods](https://github.com/kavishdevar/librepods) | [MagicPods](https://magicpods.app/)  |
-| ------------------------------------------ | ------------ | ----------------------------------------------------- | -------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------ |
-| Platforms                                  | Windows 11   | Windows 10/11                                         | Windows 11                                                     | Android, Linux                                        | Windows (+ Linux via Steam)          |
-| Price                                      | Free         | Free                                                  | Free                                                           | Free                                                  | Paid (trial)                         |
-| Open source                                | Yes, GPL-3.0 | Yes, GPL-3.0                                          | Yes, GPL-3.0                                                   | Yes, GPL-3.0                                          | No                                   |
-| Needs Test Mode                            | **No**       | Yes                                                   | Only for optional drivers                                      | No (Android: root on most devices)                    | Only for MagicAAP driver             |
-| Battery incl. case                         | Yes          | Yes                                                   | Yes                                                            | Yes                                                   | Yes                                  |
-| Ear detection                              | Yes          | Yes                                                   | Partial                                                        | Yes                                                   | Yes                                  |
-| Noise control incl. Adaptive               | Yes          | Yes                                                   | Yes                                                            | Yes                                                   | Yes (with MagicAAP)                  |
-| Conversation awareness                     | Yes          | Yes                                                   | Yes                                                            | Yes                                                   | Yes (with MagicAAP)                  |
-| Personalized Volume                        | Yes          | Yes                                                   | Yes                                                            | Yes (Android)                                         | Yes (with MagicAAP)                  |
-| Hearing Aid                                | Yes\*        | Experimental                                          | Experimental                                                   | Partial (Android, needs root)                         | No                                   |
-| Heart rate                                 | Yes (Pro 3)  | Yes (Pro 3)                                           | Yes                                                            | Experimental (Android)                                | No                                   |
-| Press-and-hold customization               | Yes          | No                                                    | Yes                                                            | Yes (Android)                                         | Yes (with MagicAAP)                  |
-| Stereo audio while mic is on               | Yes          | Yes                                                   | Yes                                                            | Experimental                                          | No                                   |
-| Mic noise-suppression modes (choose model) | Yes          | No                                                    | No                                                             | No                                                    | No                                   |
-| Voice enhancement                          | Yes          | No                                                    | No                                                             | No                                                    | No                                   |
-| Low-latency mode                           | Yes          | No                                                    | Yes                                                            | No                                                    | Yes                                  |
-| Nearby popup                               | Yes          | Yes                                                   | Yes                                                            | Yes (Android)                                         | Yes                                  |
-| Head gestures                              | No           | No                                                    | No                                                             | Yes (Android)                                         | No                                   |
-| Non-Apple earbuds                          | No           | Partial (Beats)                                       | Partial (Powerbeats Pro 2)                                     | No                                                    | Yes (Beats, Galaxy Buds, Sony, more) |
+| Feature                                    | WPods         | [NTPods](https://github.com/arctumn/ntpods) (arctumn) | [NTPods](https://github.com/Ripthulhu/ntpods) (Ripthulhu fork) | [LibrePods](https://github.com/kavishdevar/librepods) | [MagicPods](https://magicpods.app/)  |
+| ------------------------------------------ | ------------- | ----------------------------------------------------- | -------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------ |
+| Platforms                                  | Windows 10/11 | Windows 10/11                                         | Windows 11                                                     | Android, Linux                                        | Windows (+ Linux via Steam)          |
+| Price                                      | Free          | Free                                                  | Free                                                           | Free                                                  | Paid (trial)                         |
+| Open source                                | Yes, GPL-3.0  | Yes, GPL-3.0                                          | Yes, GPL-3.0                                                   | Yes, GPL-3.0                                          | No                                   |
+| Needs Test Mode                            | **No**        | Yes                                                   | Only for optional drivers                                      | No (Android: root on most devices)                    | Only for MagicAAP driver             |
+| Battery incl. case                         | Yes           | Yes                                                   | Yes                                                            | Yes                                                   | Yes                                  |
+| Ear detection                              | Yes           | Yes                                                   | Partial                                                        | Yes                                                   | Yes                                  |
+| Noise control incl. Adaptive               | Yes           | Yes                                                   | Yes                                                            | Yes                                                   | Yes (with MagicAAP)                  |
+| Conversation awareness                     | Yes           | Yes                                                   | Yes                                                            | Yes                                                   | Yes (with MagicAAP)                  |
+| Personalized Volume                        | Yes           | Yes                                                   | Yes                                                            | Yes (Android)                                         | Yes (with MagicAAP)                  |
+| Hearing Aid                                | Yes\*         | Experimental                                          | Experimental                                                   | Partial (Android, needs root)                         | No                                   |
+| Heart rate                                 | Yes (Pro 3)   | Yes (Pro 3)                                           | Yes                                                            | Experimental (Android)                                | No                                   |
+| Press-and-hold customization               | Yes           | No                                                    | Yes                                                            | Yes (Android)                                         | Yes (with MagicAAP)                  |
+| Stereo audio while mic is on               | Yes           | Yes                                                   | Yes                                                            | Experimental                                          | No                                   |
+| Mic noise-suppression modes (choose model) | Yes           | No                                                    | No                                                             | No                                                    | No                                   |
+| Voice enhancement                          | Yes           | No                                                    | No                                                             | No                                                    | No                                   |
+| Low-latency mode                           | Yes           | No                                                    | Yes                                                            | No                                                    | Yes                                  |
+| Nearby popup                               | Yes           | Yes                                                   | Yes                                                            | Yes (Android)                                         | Yes                                  |
+| Head gestures                              | No            | No                                                    | No                                                             | Yes (Android)                                         | No                                   |
+| Non-Apple earbuds                          | No            | Partial (Beats)                                       | Partial (Powerbeats Pro 2)                                     | No                                                    | Yes (Beats, Galaxy Buds, Sony, more) |
 
-\* Tested on AirPods Pro 2 only so far. Needs hearing set up on an iPhone or iPad first. WPods turns Hearing Aid and Media Assist on and off; it doesn't change the hearing settings themselves. Tried it on other AirPods? Please [open an issue](https://github.com/ajjs1ajjs/wpods/issues).
+\* Tested on AirPods Pro 2 only so far. Needs hearing set up on an iPhone or iPad first. WPods turns Hearing Aid and Media Assist on and off; it doesn't change the hearing settings themselves. Tried it on other AirPods? Please [open an issue](https://github.com/FPNDev/wpods/issues).
 
-Based on each project's README, website and source code as of 2026-10-26. If something is wrong, please [open an issue](https://github.com/ajjs1ajjs/wpods/issues).
+Based on each project's README, website and source code as of 2026-10-26. If something is wrong, please [open an issue](https://github.com/FPNDev/wpods/issues).
 
 ## Before you install
 
 ### Requirements
 
-- Windows 11, x64.
+- Windows 10 (version 2004 or later) or Windows 11, x64.
 - Administrator rights to install.
 - Internet during setup, if .NET 10 Desktop Runtime or Microsoft Edge WebView2 Runtime are missing. Setup downloads them and runs them only if they are signed by Microsoft.
 
-### Tested on
+### Tested adapters
 
-- **AirPods:** AirPods Pro 2 and AirPods Pro 3.
-- **Bluetooth adapter:** Intel Wi-Fi 6E AX211 Bluetooth (USB ID 8087:0033).
+- **Intel Wi-Fi 6E AX211** (USB ID 8087:0033) - AirPods Pro 2 & 3 - tested by the maintainer
+- **Intel Wireless-AC 9460/9560** (USB ID 8087:0AAA) - AirPods Pro 2 - tested by [@KarlTaok](https://github.com/KarlTaok) ([report](https://github.com/FPNDev/wpods/issues/2))
+- **MediaTek RZ616 (MT7922)** (USB ID 0E8D:0616) - AirPods Pro 3 - tested by [@marcoturi](https://github.com/marcoturi) ([report](https://github.com/FPNDev/wpods/issues/9))
 
-Other AirPods models and other Bluetooth adapters (Realtek, MediaTek, Qualcomm, Broadcom and others) are supported but haven't been tested yet. On some PCs the Bluetooth adapter is one part of a combined USB device. WPods supports these too, but they haven't been tested yet either.
+Thanks to everyone who provided adapter reports!
 
-**Your adapter helps everyone.** Every Bluetooth adapter is a little different, so please tell us how WPods works with yours, even if everything just works: [send an adapter report](https://github.com/ajjs1ajjs/wpods/issues/new?template=adapter_report.yml). It takes two minutes and shows the next person that their adapter is safe to use.
+Other AirPods models and other Bluetooth adapters (Realtek, Qualcomm, Broadcom and others) are supported but haven't been tested yet. On some PCs the Bluetooth adapter is one part of a combined USB device, like the MediaTek RZ616 above. WPods supports these too.
+
+**Your adapter helps everyone.** Every Bluetooth adapter is a little different, so please tell us how WPods works with yours, even if everything just works: [send an adapter report](https://github.com/FPNDev/wpods/issues/new?template=adapter_report.yml). It takes two minutes and shows the next person that their adapter is safe to use.
 
 ### What Setup changes
 
@@ -235,13 +293,13 @@ WPods speaks 45 languages:
 
 Arabic, Bangla, Bulgarian, Catalan, Chinese (Simplified; Traditional, Taiwan; Traditional, Hong Kong), Croatian, Czech, Danish, Dutch, English (US, UK, Australia, India), Finnish, French (France, Canada), German, Greek, Gujarati, Hebrew, Hindi, Hungarian, Indonesian, Italian, Japanese, Kannada, Kazakh, Korean, Lithuanian, Malay, Malayalam, Marathi, Norwegian Bokmal, Odia, Polish, Portuguese (Brazil, Portugal), Punjabi, Romanian, Slovak, Slovenian, Spanish (Spain, Latin America, US), Swedish, Tamil, Telugu, Thai, Turkish, Ukrainian, Urdu and Vietnamese.
 
-Arabic, Hebrew and Urdu use a right-to-left layout. Translations other than English and Ukrainian were made with AI help and have not been reviewed by native speakers yet. Spotted something off? Please [open an issue](https://github.com/ajjs1ajjs/wpods/issues).
+Arabic, Hebrew and Urdu use a right-to-left layout. Translations other than English and Ukrainian were made with AI help and have not been reviewed by native speakers yet. Spotted something off? Please [open an issue](https://github.com/FPNDev/wpods/issues).
 
 Choose "Same as Windows" or pick a language in WPods' Windows settings page. It switches right away.
 
 ## Help and feedback
 
-Found a bug, have an idea, or something doesn't work with your AirPods? Please [open an issue](https://github.com/ajjs1ajjs/wpods/issues/new/choose).
+Found a bug, have an idea, or something doesn't work with your AirPods? Please [open an issue](https://github.com/FPNDev/wpods/issues/new/choose).
 
 ### Reporting a problem
 

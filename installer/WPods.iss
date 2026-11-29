@@ -44,6 +44,8 @@ Name: autoupdate; Description: "Keep WPods up to date automatically"
 [InstallDelete]
 ; Service files the previous update moved aside while the service used them (see MoveServiceFilesAside).
 Type: files; Name: "{app}\*.old-*"
+; Left by an older service version that rotated its log; nothing writes it any more.
+Type: files; Name: "{commonappdata}\WPods\logs\service.1.log"
 ; Folders fully owned by the app: drop files a previous version had (e.g. a removed locale would stay selectable).
 Type: filesandordirs; Name: "{app}\web"
 Type: filesandordirs; Name: "{app}\locales"
@@ -55,6 +57,9 @@ Source: "..\.build\publish\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignor
 Source: "drivers.ps1"; DestDir: "{app}\drivers"; Flags: ignoreversion
 ; Extracted to {tmp} and run by PrepareToInstall, before any file is copied.
 Source: "..\.build\deps\{#UsbipSetup}"; Flags: dontcopy
+; One-time update steps, extracted to {tmp} (see RunUpdateSteps).
+Source: "low-latency.ps1"; Flags: dontcopy
+Source: "stereo-mic.ps1"; Flags: dontcopy
 
 [UninstallDelete]
 Type: files; Name: "{app}\drivers\installed.txt"
@@ -123,6 +128,8 @@ var
   ClosingForFirmware: Boolean;
   RemoveSettings: Boolean;
   FirstInstall: Boolean;
+  // The version this run updates, '' on a first install.
+  PreviousVersion: String;
   // Uninstall: the Bluetooth adapter is back on Windows' own driver, so usbip-win2 may go.
   AdapterRestored: Boolean;
   // Uninstall: usbip-win2 was installed by Setup but stays, so its marker must stay too.
@@ -147,6 +154,10 @@ begin
   // Read once, before this install registers itself: an update must not touch the user's startup choice.
   FirstInstall := not RegKeyExists(HKLM64,
     'Software\Microsoft\Windows\CurrentVersion\Uninstall\{08E1B0A8-4D58-46F6-B9EC-006F5CC3A69F}_is1');
+  if not RegQueryStringValue(HKLM64,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{08E1B0A8-4D58-46F6-B9EC-006F5CC3A69F}_is1',
+    'DisplayVersion', PreviousVersion) then
+    PreviousVersion := '';
   Result := True;
 end;
 
@@ -523,12 +534,14 @@ end;
 // delete and the service (and Bluetooth) keeps running until the end; if a rename fails, it is stopped first.
 function ServiceFiles: TArrayOfString;
 begin
-  SetArrayLength(Result, 5);
+  SetArrayLength(Result, 6);
   Result[0] := 'WPods.Service.exe';
   Result[1] := 'WPods.Service.dll';
   Result[2] := 'System.ServiceProcess.ServiceController.dll';
   Result[3] := 'System.Diagnostics.EventLog.dll';
   Result[4] := 'System.Diagnostics.EventLog.Messages.dll';
+  // The mic's shared jitter buffer.
+  Result[5] := 'wpods_native.dll';
 end;
 
 // Puts moved-aside files back where nothing replaced them: after a partial move or a cancelled or failed install.
@@ -899,6 +912,31 @@ begin
       ExpandConstant('{log}')]), mbError, MB_OK, IDOK);
 end;
 
+// One update step script, given the version this run updates; a failure is only logged.
+procedure RunUpdateStep(Script: String);
+var
+  Code: Integer;
+begin
+  ExtractTemporaryFile(Script);
+  if not ExecAndLogOutput(PowerShell, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+    ExpandConstant('{tmp}\' + Script) + '" -PreviousVersion ' + AddQuotes(PreviousVersion), '', SW_HIDE,
+    ewWaitUntilTerminated, Code, nil) then
+    Log('Could not run ' + Script + ': ' + SysErrorMessage(Code))
+  else if Code <> 0 then
+    Log(Format('%s exit code: %d', [Script, Code]));
+end;
+
+// Updates from before 0.4.3: low latency splits into sound and mic (low-latency.ps1); AirPods without the stereo mic
+// get Hands-Free mode back and lose the WPods mic made for them (stereo-mic.ps1). Runs while the service is stopped and
+// the app closed; a failure only leaves settings as they were.
+procedure RunUpdateSteps;
+begin
+  if PreviousVersion = '' then
+    Exit;
+  RunUpdateStep('low-latency.ps1');
+  RunUpdateStep('stereo-mic.ps1');
+end;
+
 // A failure keeps the app installed. Until the restart usbip-win2 needs, the service only starts with Windows, as a
 // takeover before it would leave every Bluetooth device without a working adapter.
 procedure InstallService;
@@ -950,6 +988,7 @@ begin
       RemoveLegacyDrivers;
     // The old service still runs from the renamed files: restart it as the new one.
     StopService;
+    RunUpdateSteps;
     InstallService;
     if LeavePage <> nil then
       if LeaveTestModeBox.Checked and not TestModeTurnedOff then begin

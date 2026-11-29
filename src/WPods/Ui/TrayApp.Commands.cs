@@ -7,6 +7,7 @@ using System.Text.Json;
 using WPods.Audio;
 using WPods.Core;
 using WPods.Nearby;
+using Shortcut = WPods.Core.Shortcut;
 
 namespace WPods.Ui;
 
@@ -14,6 +15,7 @@ namespace WPods.Ui;
 internal sealed partial class TrayApp
 {
     private static readonly TimeSpan LinkWait = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan PageRetryAfter = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan HandsFreeDropTimeout = TimeSpan.FromSeconds(5);
 
@@ -30,6 +32,7 @@ internal sealed partial class TrayApp
     private readonly string?[] _micStages = new string?[2];
 
     private const string ReleasesUrl = "https://github.com/ajjs1ajjs/wpods/releases/";
+    private const string SupportUrl = "https://github.com/FPNDev/wpods#support-wpods";
 
     private void OnMainMessage(WebPane pane, PageMessage m)
     {
@@ -37,7 +40,11 @@ internal sealed partial class TrayApp
         {
             return;
         }
-        Log.Info("ui", "main command " + Describe(m));
+        // A volume drag sends one preview per step; only the release is logged.
+        if (m.Type != "previewMixerVolume")
+        {
+            Log.Info("ui", "main command " + Describe(m));
+        }
         ulong id = Mac.TryParse(m.Id, out ulong address) ? address : 0;
         switch (m.Type)
         {
@@ -119,6 +126,44 @@ internal sealed partial class TrayApp
                 || (m.Value.ValueKind == JsonValueKind.String && MicCatalog.FindEnhancement(m.Value.GetString()!) is not null):
                 SaveMicConfig(_settings.Mic with { Enhancement = m.Value.GetString() });
                 break;
+            case "setMixerSource" when m.Id is not null && m.Value.ValueKind is JsonValueKind.True or JsonValueKind.False:
+                _mixer.SetPicked(m.Id, m.Value.GetBoolean());
+                SendMixer();
+                break;
+            case "setMixerVolume" or "previewMixerVolume" when m.Id is not null && m.Value.ValueKind == JsonValueKind.Number
+                && m.Value.TryGetInt32(out int percent) && percent is >= 0 and <= 100:
+                _mixer.SetVolume(m.Id, percent, save: m.Type == "setMixerVolume");
+                break;
+            case "setMixerEnabled" when m.Value.ValueKind is JsonValueKind.True or JsonValueKind.False:
+                _mixer.SetEnabled(m.Value.GetBoolean());
+                SendMixer();
+                break;
+            case "setHotkey" when Hotkeys.IsAction(m.Name) && TryParseShortcut(m.Value, out Shortcut? shortcut):
+                SetHotkey(m.Name!, shortcut);
+                break;
+            case "recordHotkey" when m.Value.ValueKind is JsonValueKind.True or JsonValueKind.False:
+            {
+                bool recording = m.Value.GetBoolean();
+                _hotkeys.Pause(recording);
+                if (!recording)
+                {
+                    // Registering again tells which hotkeys another app took meanwhile.
+                    SendHotkeys();
+                }
+                break;
+            }
+            case "setHotkeySounds" when m.Value.ValueKind is JsonValueKind.True or JsonValueKind.False:
+                SaveHotkeys(_settings.Hotkeys with { Sounds = m.Value.GetBoolean() });
+                SendHotkeys();
+                break;
+            case "setMixerFilter" when m.Name is "disconnected" or "disabled" && m.Value.ValueKind is JsonValueKind.True or JsonValueKind.False:
+            {
+                // The page sends "show"; the prefs store "hide" so a missing value shows everything.
+                bool hide = !m.Value.GetBoolean();
+                SavePrefs(m.Name == "disconnected" ? _prefs with { MixerHideDisconnected = hide } : _prefs with { MixerHideDisabled = hide });
+                SendMixer();
+                break;
+            }
             case "setTheme" when m.Theme is "light" or "dark" or "auto":
                 SavePrefs(_prefs with { Theme = m.Theme });
                 ApplyTheme();
@@ -160,6 +205,9 @@ internal sealed partial class TrayApp
             case "openReleaseNotes" when _service.Update.NotesUrl.StartsWith(ReleasesUrl, StringComparison.OrdinalIgnoreCase):
                 Launch(_service.Update.NotesUrl);
                 break;
+            case "openSupport":
+                Launch(SupportUrl);
+                break;
             case "openAddDevice":
                 // Windows 11 "Add a device" dialog.
                 Launch("ms-settings-connectabledevices:devicediscovery");
@@ -169,6 +217,8 @@ internal sealed partial class TrayApp
                 break;
             case "getStarted":
                 SavePrefs(_prefs with { FirstRunDone = true });
+                // The welcome page fitted the window to itself; the app goes back to the user's height.
+                main.SetHeightDip(_prefs.WindowHeight);
                 break;
             case "restartWindows":
                 RestartWindows();
@@ -181,6 +231,9 @@ internal sealed partial class TrayApp
                 break;
             case "beginDrag":
                 main.BeginDrag();
+                break;
+            case "fitHeight" when !_prefs.FirstRunDone && m.Height > 0:
+                main.FitContentHeight(m.Height);
                 break;
         }
     }
@@ -255,10 +308,19 @@ internal sealed partial class TrayApp
 
     private async void Connect(ulong address)
     {
+        if (await ConnectCoreAsync(address) is { } failure)
+        {
+            SendToast(failure, address);
+        }
+    }
+
+    // The toast id of the failure, or null (connected, cancelled or already connecting).
+    private async Task<string?> ConnectCoreAsync(ulong address)
+    {
         if (!_connecting.Add(address))
         {
             Log.Info("ui", $"connect {Mac.Format(address)}: already connecting");
-            return;
+            return null;
         }
         _cancelled.Remove(address);
         SendDevices();
@@ -304,16 +366,12 @@ internal sealed partial class TrayApp
         bool cancelled = _cancelled.Remove(address);
         Log.Info("ui", $"connect {Mac.Format(address)}: done, failure={failure ?? "none"}, cancelled={cancelled}, session={(_connections.Session is { } s ? Mac.Format(s.Address) : "none")}");
         LogConn();
-        if (cancelled || failure is null)
-        {
-            return;
-        }
-        SendToast(failure, address);
+        return cancelled ? null : failure;
     }
 
     /// <summary>
-    /// Brings the link up if needed, then attaches, within <see cref="LinkWait"/>. An attach by the connection
-    /// manager itself also counts; false on timeout, attach failure or Cancel.
+    /// Brings the link up if needed, then attaches, within <see cref="LinkWait"/>.
+    /// An attach by the connection manager itself also counts; false on timeout, attach failure or Cancel.
     /// </summary>
     private async Task<bool> ConnectAudioAsync(ulong address)
     {
@@ -333,6 +391,16 @@ internal sealed partial class TrayApp
                 Log.Info("ui", $"connect {Mac.Format(address)}: link down, asking Windows to connect audio");
                 int hr = await Task.Run(() => NearbyNative.wpn_bt_connect_audio(address), cancel.Token);
                 Log.Info("ui", $"connect {Mac.Format(address)}: connect audio hr=0x{hr:X8}, waiting for link");
+                try
+                {
+                    await link.Task.WaitAsync(PageRetryAfter, cancel.Token);
+                }
+                catch (TimeoutException)
+                {
+                    cancel.CancelAfter(LinkWait);
+                    hr = await Task.Run(() => NearbyNative.wpn_bt_connect_audio(address), cancel.Token);
+                    Log.Info("ui", $"connect {Mac.Format(address)}: no link after {PageRetryAfter.TotalSeconds:0} s, connect audio again hr=0x{hr:X8}");
+                }
                 await link.Task.WaitAsync(cancel.Token);
                 Log.Info("ui", $"connect {Mac.Format(address)}: link up");
             }
@@ -347,7 +415,7 @@ internal sealed partial class TrayApp
                 return true;
             }
             // The connection manager may still be attaching this pair on its own after the link-up event.
-            Log.Info("ui", $"connect {Mac.Format(address)}: ConnectAsync false, waiting for an attach until the 10 s deadline");
+            Log.Info("ui", $"connect {Mac.Format(address)}: ConnectAsync false, waiting for an attach until the deadline");
             await attached.Task.WaitAsync(cancel.Token);
             Log.Info("ui", $"connect {Mac.Format(address)}: attached by the connection manager");
             return true;
@@ -459,7 +527,11 @@ internal sealed partial class TrayApp
         }
     }
 
-    private async void RunCommand(Func<AapSession, CancellationToken, ValueTask<bool>> command, Dirty field)
+    private async void RunCommand(Func<AapSession, CancellationToken, ValueTask<bool>> command, Dirty field) =>
+        await RunCommandAsync(command, field, toast: true);
+
+    // False when not applied; the page then gets the current value back, and the noResponse toast when `toast`.
+    private async Task<bool> RunCommandAsync(Func<AapSession, CancellationToken, ValueTask<bool>> command, Dirty field, bool toast)
     {
         AapSession? session = _connections.Session;
         bool ok = false;
@@ -478,70 +550,100 @@ internal sealed partial class TrayApp
         }
         if (ok)
         {
-            return;
+            return true;
         }
         Log.Warn("ui", $"device command not applied (session={(session is null ? "none" : Mac.Format(session.Address))})");
         if (_connections.Session is { } current && MainLive)
         {
             SendStateDeltas(field, current.State, force: true);
         }
-        SendToast("noResponse", session?.Address ?? 0);
+        if (toast)
+        {
+            SendToast("noResponse", session?.Address ?? 0);
+        }
+        return false;
     }
 
     // ---- Host settings and app prefs ----
 
     private async void SetHostSetting(ulong address, string? name, JsonElement value)
     {
-        bool attached = _connections.Session?.Address == address;
-        HostSettings current = _settings.Get(address);
-        HostSettings? next = name switch
+        Func<HostSettings, HostSettings>? change = name switch
         {
-            "disableHandsFree" when value.ValueKind is JsonValueKind.True or JsonValueKind.False => current with { DisableHandsFree = value.GetBoolean() },
-            "lowLatency" when value.ValueKind is JsonValueKind.True or JsonValueKind.False => current with { LowLatency = value.GetBoolean() },
+            "disableHandsFree" when value.ValueKind is JsonValueKind.True or JsonValueKind.False && value.GetBoolean() is var off => s => s with { DisableHandsFree = off },
+            "lowLatency" when value.ValueKind is JsonValueKind.True or JsonValueKind.False && value.GetBoolean() is var on => s => s with { LowLatency = on },
+            "lowLatencyMic" when value.ValueKind is JsonValueKind.True or JsonValueKind.False && value.GetBoolean() is var micOn => s => s with { LowLatencyMic = micOn },
+            "hdVoice" when value.ValueKind is JsonValueKind.True or JsonValueKind.False && value.GetBoolean() is var hd => s => s with { HdVoice = hd },
             // The pipeline loads the new effective mode's model (HostSettingsChanged).
-            "micMode" when value.ValueKind == JsonValueKind.String && MessageWriter.TryParse(value.GetString(), out MicMode mode) => current with { MicMode = mode },
-            "duckPercent" when value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int duck) && duck is >= 10 and <= 90 => current with { DuckPercent = duck },
+            "micMode" when value.ValueKind == JsonValueKind.String && MessageWriter.TryParse(value.GetString(), out MicMode mode) => s => s with { MicMode = mode },
+            "duckPercent" when value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int duck) && duck is >= 10 and <= 90 => s => s with { DuckPercent = duck },
             _ => null,
         };
-        bool handsFree = next is not null && next.DisableHandsFree != current.DisableHandsFree;
-        // Only the attached pair is editable, and Hands-Free one change at a time; otherwise the saved value goes back.
-        if (next is not null && attached && !(handsFree && _handsFreeApplying.ContainsKey(address)))
+        if (change is not null)
         {
-            if (handsFree)
-            {
-                SetHandsFreeApplying(address, true);
-            }
-            int lowLatencyFailures = Volatile.Read(ref _lowLatencyFailures);
-            try
-            {
-                // Disabling Hands-Free while it is in use leaves the A2DP stream paused for good: drop it first.
-                if (next.DisableHandsFree && !current.DisableHandsFree && _mic.HandsFreeInUse)
-                {
-                    await DropHandsFreeAsync(address);
-                }
-                await _connections.SetHostSettingsAsync(address, next);
-                // The keep-alive raises Failed synchronously inside the call when Windows refuses the stream.
-                if (next.LowLatency && !current.LowLatency && Volatile.Read(ref _lowLatencyFailures) != lowLatencyFailures)
-                {
-                    await _connections.SetHostSettingsAsync(address, current);
-                }
-            }
-            catch (Exception e) when (e is Win32Exception or InvalidOperationException)
-            {
-                Log.Warn("ui", $"host setting {name} failed: {e.Message}");
-                SendToast("handsFreeFailed", address);
-                await RevertHandsFreeAsync(address, current);
-            }
-            finally
-            {
-                if (handsFree)
-                {
-                    SetHandsFreeApplying(address, false);
-                }
-            }
+            await ApplyHostSettingsAsync(address, change, toast: true);
         }
         SendHostSettings(address);
     }
+
+    /// <summary>
+    /// Only the attached pair is editable, and Hands-Free one change at a time; false otherwise, or when Windows refused
+    /// the change (the saved value goes back). <paramref name="change"/> applies to the settings current at the time of
+    /// writing, so a change made meanwhile is kept. The caller sends the host settings to the page.
+    /// </summary>
+    private async Task<bool> ApplyHostSettingsAsync(ulong address, Func<HostSettings, HostSettings> change, bool toast)
+    {
+        HostSettings current = _settings.Get(address);
+        HostSettings next = change(current);
+        // Windows' Hands-Free changes (HD voice turns it off too).
+        bool handsFree = HandsFreeOff(address, next) != HandsFreeOff(address, current);
+        if (_connections.Session?.Address != address || (handsFree && _handsFreeApplying.ContainsKey(address)))
+        {
+            return false;
+        }
+        if (handsFree)
+        {
+            SetHandsFreeApplying(address, true);
+        }
+        int lowLatencyFailures = Volatile.Read(ref _lowLatencyFailures);
+        try
+        {
+            // Disabling Hands-Free while it is in use leaves the A2DP stream paused for good: drop it first.
+            if (HandsFreeOff(address, next) && !HandsFreeOff(address, current) && _mic.HandsFreeInUse)
+            {
+                await DropHandsFreeAsync(address);
+                current = _settings.Get(address);
+                next = change(current);
+            }
+            await _connections.SetHostSettingsAsync(address, next);
+            // The keep-alive raises Failed synchronously inside the call when Windows refuses the stream.
+            if (next.LowLatency && !current.LowLatency && Volatile.Read(ref _lowLatencyFailures) != lowLatencyFailures)
+            {
+                await _connections.SetHostSettingsAsync(address, current);
+                return false;
+            }
+            return true;
+        }
+        catch (Exception e) when (e is Win32Exception or InvalidOperationException)
+        {
+            Log.Warn("ui", $"host setting change failed: {e.Message}");
+            if (toast)
+            {
+                SendToast("handsFreeFailed", address);
+            }
+            await RevertHandsFreeAsync(address, current);
+            return false;
+        }
+        finally
+        {
+            if (handsFree)
+            {
+                SetHandsFreeApplying(address, false);
+            }
+        }
+    }
+
+    private bool HandsFreeOff(ulong address, HostSettings settings) => settings.DisableHandsFree || _connections.HdVoiceOn(address, settings);
 
     // Counts Hands-Free changes in flight; the page shows a loader while any runs.
     private void SetHandsFreeApplying(ulong address, bool applying)
@@ -735,6 +837,7 @@ internal sealed partial class TrayApp
         string json = _writer.End();
         PostMain(json);
         _popup?.Pane.Post(json);
+        _osd?.Pane.Post(json);
     }
 
     private static void Launch(string target)

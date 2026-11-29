@@ -156,14 +156,16 @@ internal sealed class AapPipeServer(HciProxy hci)
         {
             return;
         }
-        // Inbound packets and the end of the channel go to the app; the pipe closes after the last message.
-        Task writer = Task.Run(async () =>
+        // Inbound packets and the end of the channel go to the app; the pipe closes after the last message. A thread of
+        // its own: on the thread pool a mic packet sometimes waited tens of ms for a worker.
+        var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        new Thread(() =>
         {
             try
             {
-                await foreach (byte[] m in ch.Messages.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
+                foreach (byte[] m in ch.Messages.GetConsumingEnumerable())
                 {
-                    await pipe.WriteAsync(m, CancellationToken.None).ConfigureAwait(false);
+                    pipe.Write(m);
                     ch.Sent(m);
                 }
             }
@@ -172,13 +174,22 @@ internal sealed class AapPipeServer(HciProxy hci)
                 // The app closed the pipe.
             }
             pipe.Dispose();
-        }, CancellationToken.None);
+            written.SetResult();
+        }) { IsBackground = true, Name = "aap pipe", Priority = ThreadPriority.Highest }.Start();
         try
         {
             while (true)
             {
                 n = await next.ConfigureAwait(false);
-                if (n == 0 || n > Protocol.MaxAapPacket || !hci.Send(ch, buffer.AsSpan(0, n)))
+                if (n == 0 || n > Protocol.MaxAapPacket)
+                {
+                    break;
+                }
+                if (buffer[0] is Protocol.VoiceControl or Protocol.VoiceDownlink or Protocol.VoiceSilence)
+                {
+                    hci.OnVoiceMessage(ch, buffer.AsSpan(0, n));
+                }
+                else if (!hci.Send(ch, buffer.AsSpan(0, n)))
                 {
                     break;
                 }
@@ -192,7 +203,7 @@ internal sealed class AapPipeServer(HciProxy hci)
         finally
         {
             hci.Close(ch);
-            await writer.ConfigureAwait(false);
+            await written.Task.ConfigureAwait(false);
         }
     }
 }
@@ -239,7 +250,7 @@ internal sealed class MicPipeServer(Engine engine)
         Log.Info("mic", "app connected");
         try
         {
-            var buffer = new byte[1 + Protocol.MaxPcm];
+            var buffer = new byte[1 + 8 + Protocol.MaxPcm];
             while (true)
             {
                 int n = await Pipes.ReadMessageAsync(pipe, buffer, stop).ConfigureAwait(false);
@@ -247,13 +258,14 @@ internal sealed class MicPipeServer(Engine engine)
                 {
                     break;
                 }
-                if (buffer[0] == Protocol.MicPcm)
+                if (buffer[0] == Protocol.MicPcm && n >= 9)
                 {
-                    engine.MicPush(buffer.AsSpan(1, n - 1));
+                    engine.MicPush(BinaryPrimitives.ReadInt64LittleEndian(buffer.AsSpan(1)), buffer.AsSpan(9, n - 9));
                 }
                 else if (buffer[0] == Protocol.MicDevice && n >= 10)
                 {
-                    engine.SetMic(BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(1)), Encoding.UTF8.GetString(buffer, 10, n - 10), reported: buffer[9] == 1);
+                    engine.SetMic(BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(1)), Encoding.UTF8.GetString(buffer, 10, n - 10),
+                        reported: (buffer[9] & Protocol.MicNameReported) != 0, hd: (buffer[9] & Protocol.MicHdVoice) != 0);
                 }
             }
         }
@@ -361,6 +373,9 @@ internal sealed class StatusPipeServer(Engine engine)
                         break;
                     case Protocol.AppStarted:
                         engine.AppStarted();
+                        break;
+                    case Protocol.SetHdVoice when n >= 10:
+                        engine.SetHdVoice(BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(1)), buffer[9] != 0);
                         break;
                 }
             }

@@ -7,6 +7,7 @@ using System.Text.Json.Serialization;
 using WPods.Audio;
 using WPods.Core;
 using WPods.Nearby;
+using Shortcut = WPods.Core.Shortcut;
 
 namespace WPods.Ui;
 
@@ -23,6 +24,7 @@ internal sealed class PageMessage
     public JsonElement Value { get; set; }
     public string[]? Ids { get; set; }
     public string[]? Modes { get; set; }
+    public double Width { get; set; }
     public double Height { get; set; }
 }
 
@@ -191,9 +193,11 @@ internal sealed class MessageWriter
         w.WriteEndObject();
     }
 
-    /// <summary>"caps" of the attached pair: its effective capabilities plus "singleBattery" for AirPods Max.</summary>
-    public static void WriteCaps(Utf8JsonWriter w, DeviceState s) =>
-        WriteCaps(w, s.Capabilities, Models.FromModelNumber(s.ModelNumber)?.SingleBattery == true);
+    /// <summary>
+    /// "caps" of the attached pair: its effective capabilities plus "singleBattery" for AirPods Max, "noStereoMic" for
+    /// models without the stereo mic stream and "hdVoice" where HD voice is offered.
+    /// </summary>
+    public static void WriteCaps(Utf8JsonWriter w, DeviceState s) => WriteCaps(w, s.Capabilities, s.ModelNumber);
 
     /// <summary>
     /// "checking": true from attach until the initial report window ends (or the handshake got no answer).
@@ -212,8 +216,10 @@ internal sealed class MessageWriter
         w.WriteStartObject("host");
         w.WriteBoolean("disableHandsFree", host.DisableHandsFree);
         w.WriteBoolean("lowLatency", host.LowLatency);
+        w.WriteBoolean("lowLatencyMic", host.LowLatencyMic);
         w.WriteString("micMode", Camel(host.MicMode));
         w.WriteNumber("duckPercent", host.DuckPercent);
+        w.WriteBoolean("hdVoice", host.HdVoice);
         w.WriteEndObject();
     }
 
@@ -269,6 +275,77 @@ internal sealed class MessageWriter
     }
 
     /// <summary>
+    /// "mixer": the endpoint list in <see cref="Mixer.Devices"/> order with each one's pick and volume, and the page
+    /// filters. A pair's Hands-Free mic is left out while that pair's Hands-Free is disabled, unless it is picked.
+    /// </summary>
+    public static void WriteMixer(Utf8JsonWriter w, IReadOnlyList<MixerDevice> devices, SettingsStore settings, UiPrefs prefs)
+    {
+        MixerConfig config = settings.Mixer;
+        w.WriteStartObject("mixer");
+        w.WriteStartArray("devices");
+        foreach (MixerDevice device in devices)
+        {
+            bool on = config.Sources.Contains(device.Id);
+            if (device.Pair != 0 && !on && settings.Get(device.Pair).DisableHandsFree)
+            {
+                continue;
+            }
+            w.WriteStartObject();
+            w.WriteString("id", device.Id);
+            w.WriteString("name", device.Name);
+            w.WriteString("flow", Camel(device.Flow));
+            w.WriteString("state", Camel(device.State));
+            w.WriteBoolean("on", on);
+            w.WriteNumber("volume", config.Volume(device.Id));
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteBoolean("enabled", config.Enabled);
+        w.WriteBoolean("hideDisconnected", prefs.MixerHideDisconnected);
+        w.WriteBoolean("hideDisabled", prefs.MixerHideDisabled);
+        w.WriteEndObject();
+    }
+
+    /// <summary>
+    /// "hotkeys": each bound action with its shortcut, its status and the other actions on the same shortcut. "char" is
+    /// the key's character in the current keyboard layout for punctuation keys, whose label depends on the layout.
+    /// </summary>
+    public static void WriteHotkeys(Utf8JsonWriter w, Hotkeys hotkeys, bool sounds)
+    {
+        w.WriteStartObject("hotkeys");
+        w.WriteBoolean("sounds", sounds);
+        w.WriteStartArray("items");
+        foreach ((string action, Shortcut shortcut) in hotkeys.Bindings)
+        {
+            w.WriteStartObject();
+            w.WriteString("action", action);
+            w.WriteNumber("vk", shortcut.Vk);
+            w.WriteNumber("mods", shortcut.Mods);
+            uint ch = shortcut.Vk is (>= 0xBA and <= 0xC0) or (>= 0xDB and <= 0xDF) or 0xE2
+                ? NativeUi.MapVirtualKey((uint)shortcut.Vk, 2) & 0xFFFF
+                : 0;
+            if (ch != 0)
+            {
+                w.WriteString("char", char.ToUpper((char)ch, System.Globalization.CultureInfo.CurrentCulture).ToString());
+            }
+            else
+            {
+                w.WriteNull("char");
+            }
+            w.WriteString("status", Camel(hotkeys.StatusOf(action)));
+            w.WriteStartArray("with");
+            foreach (string other in hotkeys.SharedWith(action))
+            {
+                w.WriteStringValue(other);
+            }
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+    }
+
+    /// <summary>
     /// One Device object; <paramref name="batteries"/> only for a pair offered nearby. "saved" = the settings remembered
     /// for the pair (display while not attached).
     /// </summary>
@@ -281,7 +358,7 @@ internal sealed class MessageWriter
         w.WriteString("name", d.Name);
         w.WriteString("model", model.Name);
         w.WriteString("art", model.Art);
-        WriteCaps(w, d.Capabilities, model.SingleBattery);
+        WriteCaps(w, d.Capabilities, d.ModelNumber);
         w.WriteString("conn", conn);
         w.WriteBoolean("hasKeys", d.HasKeys);
         if (batteries is { } b)
@@ -324,7 +401,7 @@ internal sealed class MessageWriter
         return true;
     }
 
-    private static void WriteCaps(Utf8JsonWriter w, DeviceCapabilities capabilities, bool singleBattery)
+    private static void WriteCaps(Utf8JsonWriter w, DeviceCapabilities capabilities, string? modelNumber)
     {
         w.WriteStartArray("caps");
         foreach (DeviceCapabilities capability in Capabilities)
@@ -334,9 +411,17 @@ internal sealed class MessageWriter
                 w.WriteStringValue(Camel(capability));
             }
         }
-        if (singleBattery)
+        if (Models.FromModelNumber(modelNumber)?.SingleBattery == true)
         {
             w.WriteStringValue("singleBattery");
+        }
+        if (!Models.HasStereoMic(modelNumber))
+        {
+            w.WriteStringValue("noStereoMic");
+        }
+        if (ServiceStatus.HdVoiceAllowed(modelNumber))
+        {
+            w.WriteStringValue("hdVoice");
         }
         w.WriteEndArray();
     }

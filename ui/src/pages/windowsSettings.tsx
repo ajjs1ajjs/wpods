@@ -6,13 +6,13 @@ import { post } from '../host';
 import { t } from '../i18n';
 import { Icon, Spinner } from '../icons';
 import type { Theme } from '../protocol';
-import { current, live, store, updateText } from '../state';
+import { capsOf, current, live, store, updateText } from '../state';
 import { getTheme, getUseAccent, setThemePrefs } from '../theme';
 import type { Ctx, Page } from './page';
 
 export const createWindowsSettings = (ctx: Ctx): Page => {
   const hostToggle =
-    (name: 'disableHandsFree' | 'lowLatency') =>
+    (name: 'disableHandsFree' | 'lowLatency' | 'lowLatencyMic' | 'hdVoice') =>
     (value: boolean): void => {
       const d = current();
       if (d) {
@@ -25,6 +25,8 @@ export const createWindowsSettings = (ctx: Ctx): Page => {
   let langValue!: HTMLSpanElement;
   let toLanguage!: HTMLButtonElement;
   let toMicModes!: HTMLButtonElement;
+  let toMixer!: HTMLButtonElement;
+  let toHotkeys!: HTMLButtonElement;
   const handsFree = createSwitchRow({
     id: 'hfpTitle',
     title: 'windows.handsFree',
@@ -44,6 +46,17 @@ export const createWindowsSettings = (ctx: Ctx): Page => {
     </span>
   ) as HTMLSpanElement;
   handsFree.row.append(handsFreeSpin);
+  const hdVoice = createSwitchRow({
+    id: 'hdVoiceTitle',
+    title: 'windows.hdVoice',
+    desc: 'windows.hdVoiceDesc',
+    onChange: hostToggle('hdVoice'),
+  });
+  const handsFreeNoteRow = (
+    <div class="wp-row" hidden>
+      {Note({ label: 'windows.handsFreeNoStereoMic', warning: true })}
+    </div>
+  ) as HTMLDivElement;
   const latency = createSwitchRow({
     id: 'latencyTitle',
     title: 'windows.latency',
@@ -54,6 +67,24 @@ export const createWindowsSettings = (ctx: Ctx): Page => {
   const latencyNote = Note({ label: 'windows.latencyNote', warning: true });
   latencyNote.hidden = true;
   latency.row.append(latencyNote);
+  const latencyMic = createSwitchRow({
+    id: 'latencyMicTitle',
+    title: 'windows.latencyMic',
+    desc: 'windows.latencyMicDesc',
+    stack: true,
+    onChange: hostToggle('lowLatencyMic'),
+  });
+  const latencyMicNote = Note({
+    label: 'windows.latencyMicNote',
+    warning: true,
+  });
+  latencyMicNote.hidden = true;
+  const latencyMicHdNote = Note({
+    label: 'windows.latencyMicHdNote',
+    warning: true,
+  });
+  latencyMicHdNote.hidden = true;
+  latencyMic.row.append(latencyMicNote, latencyMicHdNote);
   const startup = createSwitchRow({
     id: 'startupTitle',
     title: 'windows.startup',
@@ -104,7 +135,10 @@ export const createWindowsSettings = (ctx: Ctx): Page => {
         <h2 class="wp-group__title" ref={forDevice} />
         <div class="wp-list">
           {handsFree.row}
+          {handsFreeNoteRow}
           {latency.row}
+          {latencyMic.row}
+          {hdVoice.row}
         </div>
       </section>
       <section class="wp-group">
@@ -121,6 +155,38 @@ export const createWindowsSettings = (ctx: Ctx): Page => {
             <span class="wp-row__text">
               <span class="wp-row__title" l:text="mic.modes" />
               <span class="wp-row__desc" l:text="mic.modesDesc" />
+            </span>
+            <span class="wp-row__end">
+              <Icon name="chevron-right" />
+            </span>
+          </button>
+          <button
+            type="button"
+            class="wp-row wp-row--nav"
+            ref={toMixer}
+            onclick={() => {
+              ctx.go('mixer');
+            }}
+          >
+            <span class="wp-row__text">
+              <span class="wp-row__title" l:text="mixer.title" />
+              <span class="wp-row__desc" l:text="mixer.desc" />
+            </span>
+            <span class="wp-row__end">
+              <Icon name="chevron-right" />
+            </span>
+          </button>
+          <button
+            type="button"
+            class="wp-row wp-row--nav"
+            ref={toHotkeys}
+            onclick={() => {
+              ctx.go('hotkeys');
+            }}
+          >
+            <span class="wp-row__text">
+              <span class="wp-row__title" l:text="hotkeys.title" />
+              <span class="wp-row__desc" l:text="hotkeys.desc" />
             </span>
             <span class="wp-row__end">
               <Icon name="chevron-right" />
@@ -193,12 +259,32 @@ export const createWindowsSettings = (ctx: Ctx): Page => {
     }
     const locked = !live(d);
     setText(forDevice, t('windows.forDevice', { name: d.name }));
-    renderHost(handsFree, d.host.disableHandsFree, locked);
+    const caps = capsOf(d);
+    const hdVoiceOffered = caps.has('hdVoice');
+    // HD voice keeps Windows' Hands-Free off.
+    const hdVoiceOn = hdVoiceOffered && d.host.hdVoice;
     const applying = store.handsFreeApplying.has(d.id);
+    renderHost(
+      handsFree,
+      hdVoiceOn || d.host.disableHandsFree,
+      locked || hdVoiceOn,
+    );
     setHidden(handsFreeSwitch, applying);
     setHidden(handsFreeSpin, !applying);
+    setHidden(hdVoice.row, !hdVoiceOffered);
+    renderHost(hdVoice, d.host.hdVoice, locked || applying);
+    // Only while Hands-Free mode is off and nothing else carries the mic.
+    setHidden(
+      handsFreeNoteRow,
+      !caps.has('noStereoMic') || hdVoiceOn || !d.host.disableHandsFree,
+    );
     renderHost(latency, d.host.lowLatency, locked);
     setHidden(latencyNote, !d.host.lowLatency);
+    // Only for a pair whose mic comes through WPods.
+    setHidden(latencyMic.row, caps.has('noStereoMic') && !hdVoiceOn);
+    renderHost(latencyMic, d.host.lowLatencyMic, locked);
+    setHidden(latencyMicNote, !d.host.lowLatencyMic || hdVoiceOn);
+    setHidden(latencyMicHdNote, !d.host.lowLatencyMic || !hdVoiceOn);
     setChecked(startup.input, store.startup);
     theme.set(getTheme());
     setChecked(accent.input, getUseAccent());
@@ -233,6 +319,10 @@ export const createWindowsSettings = (ctx: Ctx): Page => {
         ? toLanguage
         : from === 'micModes'
           ? toMicModes
-          : null,
+          : from === 'mixer'
+            ? toMixer
+            : from === 'hotkeys'
+              ? toHotkeys
+              : null,
   };
 };

@@ -13,6 +13,8 @@ export type PageName =
   | 'pair'
   | 'enhancement'
   | 'micModes'
+  | 'mixer'
+  | 'hotkeys'
   | 'legal';
 
 export type Page = {

@@ -6,12 +6,16 @@ import type {
   Device,
   DeviceId,
   HostToMain,
+  HotkeyAction,
+  HotkeyItem,
+  Hotkeys,
   Language,
   MicCatalog,
   MicConfig,
   MicMode,
   MicSlot,
   MicStatus,
+  Mixer,
   State,
   ToastId,
   UpdateInfo,
@@ -29,7 +33,9 @@ export type Section =
   | 'windows'
   | 'langs'
   | 'firstRun'
-  | 'update';
+  | 'update'
+  | 'mixer'
+  | 'hotkeys';
 type Entry = Device & { capSet: Set<Capability> };
 
 const BATTERY_PARTS = {
@@ -54,6 +60,8 @@ const ALL_SECTIONS: Section[] = [
   'langs',
   'firstRun',
   'update',
+  'mixer',
+  'hotkeys',
 ];
 
 export const store = {
@@ -95,6 +103,14 @@ export const store = {
     enhancement: null,
   } as MicConfig,
   micEnabled: new Set<MicMode>(),
+  mixer: {
+    devices: [],
+    enabled: true,
+    hideDisconnected: false,
+    hideDisabled: false,
+  } as Mixer,
+  hotkeySounds: true,
+  hotkeys: new Map<HotkeyAction, HotkeyItem>(),
   micLoading: { mode: null, enhancement: null } as Record<
     MicSlot,
     string | null
@@ -156,12 +172,24 @@ export const applyMicConfig = (config: MicConfig): void => {
   mark('mic');
 };
 
+const applyHotkeys = (hotkeys: Hotkeys): void => {
+  store.hotkeySounds = hotkeys.sounds;
+  store.hotkeys.clear();
+  for (const item of hotkeys.items) {
+    store.hotkeys.set(item.action, item);
+  }
+  mark('hotkeys');
+};
+
 export const current = (): Entry | null =>
   store.selected === null ? null : (store.byId.get(store.selected) ?? null);
 export const live = (d: Entry): State | null =>
   d.conn === 'connected' && d.id === store.attached ? store.state : null;
 export const capsOf = (d: Entry): Set<Capability> =>
   live(d) ? store.stateCaps : d.capSet;
+// The WPods mic's name in Windows is "Headset (<label>, <AirPods name>)": "HD" for models without the stereo mic.
+export const micLabel = (d: Entry | null): string =>
+  d !== null && capsOf(d).has('noStereoMic') ? 'HD' : 'A2DP';
 
 const disconnecting = new Set<DeviceId>();
 const MASKED = new Set<Conn>(['connected', 'reconnecting', 'connecting']);
@@ -259,6 +287,8 @@ export const apply = (msg: HostToMain): void => {
       store.windowsLanguageName = msg.windowsLanguageName;
       store.micCatalog = msg.micCatalog;
       applyMicConfig(msg.micConfig);
+      store.mixer = msg.mixer;
+      applyHotkeys(msg.hotkeys);
       store.micLoading.mode = null;
       store.micLoading.enhancement = null;
       store.mic = msg.mic;
@@ -344,6 +374,13 @@ export const apply = (msg: HostToMain): void => {
     case 'micStage':
       store.micLoading[msg.slot] = msg.state === 'loading' ? msg.id : null;
       mark('mic');
+      break;
+    case 'mixer':
+      store.mixer = msg.mixer;
+      mark('mixer');
+      break;
+    case 'hotkeys':
+      applyHotkeys(msg.hotkeys);
       break;
     case 'update':
       store.update = msg.update;

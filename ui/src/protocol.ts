@@ -1,3 +1,5 @@
+import type { IconName } from './icons';
+
 export type DeviceId = string;
 export type Battery = { pct: number; charging: boolean } | null;
 export type Batteries = {
@@ -24,7 +26,9 @@ export type Capability =
   | 'hearingAid'
   | 'mediaAssist'
   | 'heartRate'
-  | 'singleBattery';
+  | 'singleBattery'
+  | 'noStereoMic'
+  | 'hdVoice';
 export type Conn =
   | 'connected'
   | 'connecting'
@@ -35,9 +39,13 @@ export type Conn =
 export type MicMode = 'standard' | 'voiceIsolation' | 'wideSpectrum';
 type HostSettings = {
   disableHandsFree: boolean;
+  // Low audio latency (sound) and low mic latency.
   lowLatency: boolean;
+  lowLatencyMic: boolean;
   micMode: MicMode;
   duckPercent: number;
+  // Applies only where the caps contain 'hdVoice'.
+  hdVoice: boolean;
 };
 export type MicSlot = 'mode' | 'enhancement';
 type StageLoad = 'loading' | 'ready' | 'failed';
@@ -126,7 +134,8 @@ export type AccentRamp = {
   light3: string;
 };
 export type Language = { code: string; originalName: string; engName: string };
-export type MicStatus = 'notActive' | 'starting' | 'live' | 'problem';
+export type MicStatus =
+  'notActive' | 'starting' | 'live' | 'problem' | 'unsupported';
 export type ToastId =
   | 'noResponse'
   | 'connectFailed'
@@ -169,6 +178,71 @@ type Prefs = {
   visible: boolean;
 };
 
+type MixerFlow = 'input' | 'output';
+type MixerState = 'active' | 'disabled' | 'notPresent' | 'unplugged';
+export type MixerDevice = {
+  id: string;
+  name: string;
+  flow: MixerFlow;
+  state: MixerState;
+  on: boolean;
+  // 0..100, kept while not picked.
+  volume: number;
+};
+// Devices: inputs first, then outputs; in each, active ones first, then by name. Off: nothing plays, picks stay.
+export type Mixer = {
+  devices: MixerDevice[];
+  enabled: boolean;
+  hideDisconnected: boolean;
+  hideDisabled: boolean;
+};
+
+export type HotkeyAction =
+  | 'noise.cycle'
+  | 'noise.off'
+  | 'noise.transparency'
+  | 'noise.adaptive'
+  | 'noise.noiseCancellation'
+  | 'mic.cycle'
+  | 'mic.standard'
+  | 'mic.voiceIsolation'
+  | 'mic.wideSpectrum'
+  | 'mixer.on'
+  | 'mixer.off'
+  | 'lowLatency.on'
+  | 'lowLatency.off'
+  | 'lowLatencyMic.on'
+  | 'lowLatencyMic.off'
+  | 'handsFree.on'
+  | 'handsFree.off'
+  | 'conversation.on'
+  | 'conversation.off'
+  | 'hearingAid.on'
+  | 'hearingAid.off'
+  | 'mediaAssist.on'
+  | 'mediaAssist.off'
+  | 'connection.on'
+  | 'connection.off'
+  | 'window.toggle';
+export type HotkeyStatus = 'ok' | 'toggle' | 'conflict' | 'taken' | 'reserved';
+// vk: Windows virtual-key code; mods: Alt 1, Ctrl 2, Shift 4, Win 8. `char` labels layout-dependent punctuation keys.
+export type Shortcut = { vk: number; mods: number };
+export type HotkeyItem = Shortcut & {
+  action: HotkeyAction;
+  char: string | null;
+  status: HotkeyStatus;
+  with: HotkeyAction[];
+};
+export type Hotkeys = { sounds: boolean; items: HotkeyItem[] };
+
+export type OsdTone = 'on' | 'off' | 'mode' | 'fail' | 'pending';
+export type OsdItem = {
+  icon: IconName;
+  title: string;
+  detail: string;
+  tone: OsdTone;
+};
+
 type CommonMessage =
   | ({ type: 'labels' } & Labels)
   | { type: 'prefs'; startup?: boolean; theme?: Theme; useAccent?: boolean }
@@ -192,6 +266,8 @@ type MainInit = { type: 'init' } & Labels &
     mic: MicStatus;
     micCatalog: MicCatalog;
     micConfig: MicConfig;
+    mixer: Mixer;
+    hotkeys: Hotkeys;
   };
 
 export type HostToMain =
@@ -215,6 +291,8 @@ export type HostToMain =
   | { type: 'mic'; status: MicStatus }
   | { type: 'micConfig'; config: MicConfig }
   | { type: 'micStage'; slot: MicSlot; id: string | null; state: StageLoad }
+  | { type: 'mixer'; mixer: Mixer }
+  | { type: 'hotkeys'; hotkeys: Hotkeys }
   | { type: 'update'; update: UpdateInfo }
   | { type: 'adapter'; unsupported: boolean }
   | { type: 'restart'; pending: boolean }
@@ -237,9 +315,17 @@ export type MainToHost =
         | 'setHearingAid'
         | 'setAccent'
         | 'setStartup'
-        | 'setAutoUpdate';
+        | 'setAutoUpdate'
+        | 'setMixerEnabled'
+        | 'setHotkeySounds'
+        // true while a hotkey is being recorded: the host lets go of every hotkey meanwhile.
+        | 'recordHotkey';
       value: boolean;
     }
+  // The welcome page's content height in DIPs: the window opens at it.
+  | { type: 'fitHeight'; height: number }
+  // null clears the hotkey.
+  | { type: 'setHotkey'; name: HotkeyAction; value: Shortcut | null }
   | { type: 'setMediaAssist'; name: 'calls' | 'media'; value: boolean }
   | { type: 'setMicSide'; side: MicSide }
   | { type: 'setPressSpeed'; value: PressSpeed }
@@ -248,7 +334,7 @@ export type MainToHost =
   | {
       type: 'setHostSetting';
       id: DeviceId;
-      name: 'disableHandsFree' | 'lowLatency';
+      name: 'disableHandsFree' | 'lowLatency' | 'lowLatencyMic' | 'hdVoice';
       value: boolean;
     }
   | { type: 'setHostSetting'; id: DeviceId; name: 'micMode'; value: MicMode }
@@ -257,6 +343,15 @@ export type MainToHost =
   | { type: 'setMicModes'; modes: MicMode[] }
   | { type: 'setMicModel'; mode: MicMode; name: string }
   | { type: 'setEnhancement'; value: string | null }
+  | { type: 'setMixerSource'; id: string; value: boolean }
+  // preview: live while dragging, not saved; set: on release, saved.
+  | { type: 'previewMixerVolume' | 'setMixerVolume'; id: string; value: number }
+  // value = show.
+  | {
+      type: 'setMixerFilter';
+      name: 'disconnected' | 'disabled';
+      value: boolean;
+    }
   | { type: 'setTheme'; theme: Theme }
   | { type: 'setLanguage'; code: string }
   | { type: 'openLegal'; name: 'license' | 'notices' }
@@ -268,6 +363,7 @@ export type MainToHost =
         | 'updateNow'
         | 'dismissUpdate'
         | 'openReleaseNotes'
+        | 'openSupport'
         | 'openAddDevice'
         | 'getStarted'
         | 'restartWindows'
@@ -282,3 +378,17 @@ export type PopupToHost =
   | { type: 'popupCancel' }
   | { type: 'popupDismiss'; ids: DeviceId[] }
   | { type: 'popupSize'; height: number };
+
+export type HostToOsd =
+  | CommonMessage
+  | ({ type: 'init' } & Labels & Prefs)
+  | { type: 'osd'; seq: number; items: OsdItem[] }
+  // The window has the reported size; the page answers osdReady once it painted.
+  | { type: 'osdPlaced' };
+
+// osdHidden carries the seq of the notification that faded out.
+export type OsdToHost =
+  | { type: 'ready'; page: 'osd' }
+  | { type: 'osdSize'; width: number; height: number }
+  | { type: 'osdReady' }
+  | { type: 'osdHidden'; value: number };

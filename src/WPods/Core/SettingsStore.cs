@@ -19,12 +19,20 @@ public sealed record HostSettings
     public static readonly HostSettings Default = new();
 
     public bool DisableHandsFree { get; init; } = true;
+    /// <summary>Low audio latency: Windows' sound stream to the pair is kept running.</summary>
     public bool LowLatency { get; init; }
+    /// <summary>Low mic latency: the AirPods mic (or HD voice link) streams all the time.</summary>
+    public bool LowLatencyMic { get; init; }
     /// <summary>Saved mic mode; <see cref="MicConfig.EffectiveMode"/> gives the one that runs.</summary>
     [JsonConverter(typeof(MicModeJsonConverter))]
     public MicMode MicMode { get; init; }
     /// <summary>Media volume during a conversation, in percent of the previous volume; clamped to 10..90 on load.</summary>
     public int DuckPercent { get; init; } = DefaultDuckPercent;
+    /// <summary>
+    /// HD voice (experimental): WPods runs Hands-Free with the pair instead of Windows and carries its mic. Applies only
+    /// where <see cref="ServiceStatus.HdVoiceAllowed"/>.
+    /// </summary>
+    public bool HdVoice { get; init; }
 
     internal const int DefaultDuckPercent = 40;
     internal const int MinDuckPercent = 10;
@@ -46,6 +54,38 @@ public sealed record UiPrefs
     public bool FirstRunDone { get; init; }
     /// <summary>Version whose "update available" note the user dismissed.</summary>
     public string? DismissedUpdate { get; init; }
+    /// <summary>The Mixer page hides unplugged endpoints (picked ones always show).</summary>
+    public bool MixerHideDisconnected { get; init; }
+    /// <summary>The Mixer page hides endpoints disabled in Windows (picked ones always show).</summary>
+    public bool MixerHideDisabled { get; init; }
+}
+
+/// <summary>
+/// App-wide Mixer settings (settings.json "mixer"): the picked Windows audio endpoint IDs and each endpoint's volume
+/// in percent (0..100), kept while it is not picked.
+/// </summary>
+public sealed record MixerConfig(IReadOnlySet<string> Sources, IReadOnlyDictionary<string, int> Volumes)
+{
+    public const int DefaultVolume = 100;
+
+    public static readonly MixerConfig Default = new(new HashSet<string>(), new Dictionary<string, int>());
+
+    /// <summary>Off: nothing plays, the picks and volumes stay.</summary>
+    public bool Enabled { get; init; } = true;
+
+    public int Volume(string id) => Volumes.GetValueOrDefault(id, DefaultVolume);
+}
+
+/// <summary>A global shortcut: Win32 virtual-key code and MOD_* flags (Alt 1, Ctrl 2, Shift 4, Win 8).</summary>
+public readonly record struct Shortcut(int Vk, int Mods);
+
+/// <summary>
+/// App-wide hotkeys (settings.json "hotkeys"): the shortcut per action id, null until the user first changes one (the
+/// defaults apply), and whether a hotkey's change plays a sound.
+/// </summary>
+public sealed record HotkeyConfig(IReadOnlyDictionary<string, Shortcut>? Bindings, bool Sounds)
+{
+    public static readonly HotkeyConfig Default = new(null, true);
 }
 
 /// <summary>
@@ -137,6 +177,8 @@ public sealed class SettingsStore
     private ulong _lastUsed;
     private UiPrefs _ui = UiPrefs.Default;
     private MicConfig _mic = MicConfig.Default;
+    private MixerConfig _mixer = MixerConfig.Default;
+    private HotkeyConfig _hotkeys = HotkeyConfig.Default;
 
     public SettingsStore()
         : this(
@@ -166,7 +208,7 @@ public sealed class SettingsStore
         Log.Info("settings", $"loaded: lastUsed={(_lastUsed == 0 ? "none" : Mac.Format(_lastUsed))} devices={_devices.Count} models={_models.Count} capabilities={_capabilities.Count} keys={_keys.Count} language={_ui.Language} theme={_ui.Theme}");
     }
 
-    /// <summary>Raised on the caller's thread of <see cref="ConnectionManager.SetHostSettingsAsync"/>.</summary>
+    /// <summary>Raised on the caller's thread of <see cref="ConnectionManager.SetHostSettingsAsync"/> or of a per-model default.</summary>
     public event Action<ulong, HostSettings>? HostSettingsChanged;
 
     /// <summary>Raised on the caller's thread of <see cref="SetMic"/>, outside the store's lock.</summary>
@@ -252,6 +294,48 @@ public sealed class SettingsStore
         }
     }
 
+    public MixerConfig Mixer
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _mixer;
+            }
+        }
+    }
+
+    /// <summary>Stores a caller-validated config; it is kept in memory even when saving throws.</summary>
+    public void SetMixer(MixerConfig config)
+    {
+        lock (_lock)
+        {
+            _mixer = config;
+            SaveSettings();
+        }
+    }
+
+    public HotkeyConfig Hotkeys
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _hotkeys;
+            }
+        }
+    }
+
+    /// <summary>Stores a caller-validated config; it is kept in memory even when saving throws.</summary>
+    public void SetHotkeys(HotkeyConfig config)
+    {
+        lock (_lock)
+        {
+            _hotkeys = config;
+            SaveSettings();
+        }
+    }
+
     public HostSettings Get(ulong address) => Read(_devices, address, HostSettings.Default);
 
     public DeviceModel? GetModel(ulong address)
@@ -313,6 +397,30 @@ public sealed class SettingsStore
         finally
         {
             if (changed)
+            {
+                HostSettingsChanged?.Invoke(address, settings);
+            }
+        }
+    }
+
+    /// <summary>Like <see cref="Set"/>, but only for a pair without saved settings.</summary>
+    internal void SetIfMissing(ulong address, HostSettings settings)
+    {
+        bool added = false;
+        try
+        {
+            lock (_lock)
+            {
+                added = _devices.TryAdd(address, settings);
+                if (added)
+                {
+                    SaveSettings();
+                }
+            }
+        }
+        finally
+        {
+            if (added)
             {
                 HostSettingsChanged?.Invoke(address, settings);
             }
@@ -439,6 +547,8 @@ public sealed class SettingsStore
             UiPrefs ui = file.Ui ?? UiPrefs.Default;
             _ui = ui with { Theme = ui.Theme ?? UiPrefs.Default.Theme, Language = ui.Language ?? UiPrefs.Default.Language };
             _mic = file.Mic is { } mic ? LoadMic(mic) : MicConfig.Default;
+            _mixer = file.Mixer is { } mixer ? LoadMixer(mixer) : MixerConfig.Default;
+            _hotkeys = file.Hotkeys is { } hotkeys ? LoadHotkeys(hotkeys) : HotkeyConfig.Default;
             if (file.LastUsed is { } last && Mac.TryParse(last, out ulong lastUsed))
             {
                 _lastUsed = lastUsed;
@@ -507,6 +617,8 @@ public sealed class SettingsStore
             _lastUsed = 0;
             _ui = UiPrefs.Default;
             _mic = MicConfig.Default;
+            _mixer = MixerConfig.Default;
+            _hotkeys = HotkeyConfig.Default;
             _devices.Clear();
             _models.Clear();
             _capabilities.Clear();
@@ -582,6 +694,60 @@ public sealed class SettingsStore
 
     private static string ModeName(MicMode mode) => JsonNamingPolicy.CamelCase.ConvertName(mode.ToString());
 
+    // Null entries are dropped and volumes clamped to 0..100.
+    private static MixerConfig LoadMixer(MixerFile file)
+    {
+        var sources = new HashSet<string>();
+        foreach (string? id in file.Sources ?? [])
+        {
+            if (id is not null)
+            {
+                sources.Add(id);
+            }
+        }
+        var volumes = new Dictionary<string, int>();
+        foreach ((string id, int volume) in file.Volumes ?? [])
+        {
+            volumes[id] = Math.Clamp(volume, 0, 100);
+        }
+        return new MixerConfig(sources, volumes) { Enabled = file.Enabled ?? true };
+    }
+
+    private static MixerFile SaveMixer(MixerConfig config) =>
+        new() { Sources = [.. config.Sources], Volumes = new(config.Volumes), Enabled = config.Enabled };
+
+    // Entries with a null or out-of-range shortcut are dropped; action ids are checked where hotkeys register.
+    private static HotkeyConfig LoadHotkeys(HotkeyFile file)
+    {
+        Dictionary<string, Shortcut>? bindings = null;
+        if (file.Bindings is not null)
+        {
+            bindings = [];
+            foreach ((string action, ShortcutFile? shortcut) in file.Bindings)
+            {
+                if (shortcut is { Vk: > 0 and < 0xFF, Mods: >= 0 and <= 0xF })
+                {
+                    bindings[action] = new Shortcut(shortcut.Vk, shortcut.Mods);
+                }
+            }
+        }
+        return new HotkeyConfig(bindings, file.Sounds ?? true);
+    }
+
+    private static HotkeyFile SaveHotkeys(HotkeyConfig config)
+    {
+        Dictionary<string, ShortcutFile?>? bindings = null;
+        if (config.Bindings is not null)
+        {
+            bindings = [];
+            foreach ((string action, Shortcut shortcut) in config.Bindings)
+            {
+                bindings[action] = new ShortcutFile { Vk = shortcut.Vk, Mods = shortcut.Mods };
+            }
+        }
+        return new HotkeyFile { Bindings = bindings, Sounds = config.Sounds };
+    }
+
     // One-time import of %UserProfile%\.wpods\device_settings.jsonl (left in place).
     private void Migrate(string legacyFile)
     {
@@ -606,7 +772,7 @@ public sealed class SettingsStore
                 _devices[address] = new HostSettings
                 {
                     DisableHandsFree = record.DisableHandsFreeMode ?? true,
-                    LowLatency = record.LowLatencyMode ?? false,
+                    LowLatencyMic = record.LowLatencyMode ?? false,
                     MicMode = record.MicMode == "noiseCancelling" ? MicMode.VoiceIsolation : MicMode.Standard,
                 };
             }
@@ -619,7 +785,7 @@ public sealed class SettingsStore
 
     private void SaveSettings()
     {
-        var file = new SettingsFile { LastUsed = _lastUsed == 0 ? null : Mac.Format(_lastUsed), Ui = _ui, Mic = SaveMic(_mic) };
+        var file = new SettingsFile { LastUsed = _lastUsed == 0 ? null : Mac.Format(_lastUsed), Ui = _ui, Mic = SaveMic(_mic), Mixer = SaveMixer(_mixer), Hotkeys = SaveHotkeys(_hotkeys) };
         SaveMap(_devices, file.Devices);
         SaveMap(_models, file.Models);
         SaveMap(_capabilities, file.Capabilities);
@@ -716,6 +882,10 @@ internal sealed class SettingsFile
     public UiPrefs? Ui { get; set; }
     /// <summary>Missing means <see cref="MicConfig.Default"/>.</summary>
     public MicFile? Mic { get; set; }
+    /// <summary>Missing means <see cref="MixerConfig.Default"/>.</summary>
+    public MixerFile? Mixer { get; set; }
+    /// <summary>Missing means <see cref="HotkeyConfig.Default"/>.</summary>
+    public HotkeyFile? Hotkeys { get; set; }
     public Dictionary<string, HostSettings> Devices { get; set; } = [];
     public Dictionary<string, DeviceModel> Models { get; set; } = [];
     public Dictionary<string, DeviceCapabilities> Capabilities { get; set; } = [];
@@ -740,6 +910,28 @@ internal sealed class MicFile
     /// <summary>Model id per lower-camel mode name.</summary>
     public Dictionary<string, string>? Models { get; set; }
     public string? Enhancement { get; set; }
+}
+
+/// <summary>settings.json "mixer": picked endpoint IDs and volume (percent) per endpoint ID.</summary>
+internal sealed class MixerFile
+{
+    public List<string?>? Sources { get; set; }
+    public Dictionary<string, int>? Volumes { get; set; }
+    /// <summary>Missing means on.</summary>
+    public bool? Enabled { get; set; }
+}
+
+/// <summary>settings.json "hotkeys": bindings missing until the user first changes one.</summary>
+internal sealed class HotkeyFile
+{
+    public Dictionary<string, ShortcutFile?>? Bindings { get; set; }
+    public bool? Sounds { get; set; }
+}
+
+internal sealed class ShortcutFile
+{
+    public int Vk { get; set; }
+    public int Mods { get; set; }
 }
 
 internal sealed class LegacyRecord

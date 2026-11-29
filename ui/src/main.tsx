@@ -12,9 +12,11 @@ import { createEnhancement } from './pages/enhancement';
 import { createFirstRun } from './pages/firstRun';
 import { createHearing } from './pages/hearing';
 import { createHome } from './pages/home';
+import { createHotkeys } from './pages/hotkeys';
 import { createLanguage } from './pages/language';
 import { createLegal } from './pages/legal';
 import { createMicModes } from './pages/micModes';
+import { createMixer } from './pages/mixer';
 import type { Ctx, Page, PageName } from './pages/page';
 import { createPairGuide } from './pages/pairGuide';
 import { createRestartNeeded } from './pages/restartNeeded';
@@ -50,6 +52,8 @@ const ROUTES: Record<PageName, Route> = {
     parent: 'home',
   },
   micModes: { create: createMicModes, title: 'mic.modes', parent: 'windows' },
+  mixer: { create: createMixer, title: 'mixer.title', parent: 'windows' },
+  hotkeys: { create: createHotkeys, title: 'hotkeys.title', parent: 'windows' },
   legal: { create: createLegal, title: 'legal.title', parent: 'home' },
 };
 
@@ -76,12 +80,13 @@ const back = (): void => {
   if (!shown) {
     return;
   }
-  built.get(shown)?.page.leave?.();
   requested = ROUTES[shown].parent ?? 'home';
   navDir = -1;
   ctx.update('page');
 };
 
+let titlebar!: HTMLDivElement;
+let fitted = 0;
 let backBtn!: HTMLButtonElement;
 let pageTitle!: HTMLSpanElement;
 let appTitle!: HTMLDivElement;
@@ -106,6 +111,7 @@ const shell = (
   <div class="wp-window">
     <div
       class="wp-titlebar"
+      ref={titlebar}
       onmousedown={(e) => {
         if (e.button === 0) {
           e.preventDefault();
@@ -215,6 +221,10 @@ const renderPage = (): void => {
     return;
   }
   const left = shown;
+  // Not only Back leaves a page: it is also replaced when the app state changes (no devices, restart needed).
+  if (left) {
+    built.get(left)?.page.leave?.();
+  }
   const b = pageOf(top);
   const el = b.page.el;
   el.classList.remove('wp-page-enter', 'wp-page-back');
@@ -235,6 +245,30 @@ const renderPage = (): void => {
     b.page.returnFocus?.(left)?.focus();
   }
   navDir = 0;
+};
+
+// The welcome page asks for a window height that shows all of it: titlebar, body padding and its centred box's
+// content (the box itself stretches to the window, so its children are measured).
+const fitFirstRun = (page: HTMLElement): void => {
+  const box = page.firstElementChild as HTMLElement;
+  const top = (box.firstElementChild as HTMLElement).getBoundingClientRect()
+    .top;
+  const bottom = (box.lastElementChild as HTMLElement).getBoundingClientRect()
+    .bottom;
+  const bodyStyle = getComputedStyle(body);
+  const boxStyle = getComputedStyle(box);
+  const height = Math.ceil(
+    titlebar.offsetHeight +
+      parseFloat(bodyStyle.paddingTop) +
+      parseFloat(boxStyle.paddingTop) +
+      (bottom - top) +
+      parseFloat(boxStyle.paddingBottom) +
+      parseFloat(bodyStyle.paddingBottom),
+  );
+  if (height !== fitted) {
+    fitted = height;
+    post({ type: 'fitHeight', height });
+  }
 };
 
 const render = (): void => {
@@ -276,6 +310,9 @@ const render = (): void => {
     }
   }
   dirty.clear();
+  if (shown === 'firstRun') {
+    fitFirstRun(pageOf('firstRun').page.el);
+  }
 };
 
 const onMessage = (msg: HostToMain): void => {
