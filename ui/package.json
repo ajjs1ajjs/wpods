@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "lint": "oxlint"
   },
   "devDependencies": {
     "@stylistic/eslint-plugin": "^5.10.0",

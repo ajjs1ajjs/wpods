@@ -1,4 +1,4 @@
-# Builds wpods_native.dll (x64, MSVC /O2 /guard:cf, C++/WinRT from Windows SDK 10.0.28000.0, hybrid CRT: static vcruntime + system UCRT).
+# Builds wpods_native.dll (x64, MSVC /O2 /guard:cf, C++/WinRT from Windows SDK 10.0.28000.0 or newest available, hybrid CRT: static vcruntime + system UCRT).
 # Compiles the pinned liblc3 release into it (LC3 codec, wrapped by helper\lc3.cpp).
 # Output: .build\native\bin\wpods_native.dll (import lib: .build\native\obj\helper\wpods_native.lib)
 $ErrorActionPreference = 'Stop'
@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 . "$PSScriptRoot\common.ps1"
 
-$Sdk = '10.0.28000.0'
+$PreferredSdk = '10.0.28000.0'
 
 $Lc3Version = '1.1.3'
 $Lc3Url = "https://github.com/google/liblc3/archive/refs/tags/v$Lc3Version.tar.gz"
@@ -24,10 +24,22 @@ if (Test-Path $obj) {
 New-Item -ItemType Directory -Force $obj, $bin, $dl | Out-Null
 
 $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
-$cppwinrt = "$kits\Include\$Sdk\cppwinrt"
-if (-not (Test-Path "$cppwinrt\winrt\base.h")) {
-    throw "C++/WinRT headers not found in Windows SDK $Sdk ($cppwinrt)"
+$Sdk = $null
+if (Test-Path "$kits\Include\$PreferredSdk\cppwinrt\winrt\base.h") {
+    $Sdk = $PreferredSdk
+} elseif (Test-Path "$kits\Include") {
+    $Sdk = Get-ChildItem "$kits\Include" -Directory |
+        Where-Object {
+            $_.Name -as [version] -and (Test-Path (Join-Path $_.FullName 'cppwinrt\winrt\base.h'))
+        } |
+        Sort-Object { [version]$_.Name } -Descending |
+        Select-Object -First 1 -ExpandProperty Name
 }
+if (-not $Sdk) {
+    throw "C++/WinRT headers not found in any Windows SDK under $kits\Include (preferred $PreferredSdk)"
+}
+$cppwinrt = "$kits\Include\$Sdk\cppwinrt"
+Write-Host "Using Windows SDK $Sdk"
 
 $lc3Archive = "$dl\liblc3-$Lc3Version.tar.gz"
 Get-Pinned $Lc3Url $lc3Archive $Lc3Sha256
