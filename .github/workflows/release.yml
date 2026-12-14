@@ -1,38 +1,110 @@
 name: Release
 
+# Fast manual GitHub-hosted release for ajjs1ajjs/wpods (public repo — unlimited
+# Actions minutes). Replaces legacy self-hosted runner with windows-latest,
+# caches native DLLs/models across runs, builds WPods-Setup.exe and publishes
+# with SHA256SUMS.txt to GitHub Releases.
+
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump'
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: 'Explicit x.y.z (overrides bump)'
+        required: false
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-wpods
+  cancel-in-progress: false
+
 jobs:
   release:
-    if: github.repository == 'FPNDev/wpods'
-    runs-on: [self-hosted, windows]
+    name: Build & publish WPods Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
-      - name: Check tag matches build.ps1
-        shell: pwsh
-        run: |
-          $version = (Select-String -Path build.ps1 -Pattern "^\`$Version = '([^']+)'").Matches[0].Groups[1].Value
-          if ($env:GITHUB_REF_NAME -ne "v$version") {
-            throw "Tag $env:GITHUB_REF_NAME does not match build.ps1 version $version (expected v$version)"
-          }
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
 
-      - name: Build
-        shell: pwsh
-        run: ./build.ps1
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
 
-      - name: Create draft release
+      - name: Cache native audio DLLs and models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/native/bin
+          key: wpods-native-${{ hashFiles('native/**') }}
+
+      - name: Bump version, build installer and publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/WPods-Setup.exe --draft --title $env:GITHUB_REF_NAME --notes ''
-          if ($LASTEXITCODE -ne 0) {
-            throw "gh release create failed ($LASTEXITCODE)"
+          $ErrorActionPreference = 'Stop'
+          $buildPs1 = Join-Path $PWD 'build.ps1'
+          $buildText = [IO.File]::ReadAllText($buildPs1)
+          if ($buildText -notmatch "(?m)^\`$Version = '(\d+\.\d+\.\d+)'") { throw 'Could not parse $Version from build.ps1' }
+          $currentVer = $Matches[1]
+          if ($env:INPUT_VERSION) {
+            if ($env:INPUT_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'version must be X.Y.Z' }
+            $next = $env:INPUT_VERSION
+          } else {
+            $v = [version]$currentVer
+            $next = switch ($env:INPUT_BUMP) {
+              'major' { "$($v.Major + 1).0.0" }
+              'minor' { "$($v.Major).$($v.Minor + 1).0" }
+              default { "$($v.Major).$($v.Minor).$($v.Build + 1)" }
+            }
           }
+          $tag = "v$next"
+          Write-Host "Releasing $tag"
+
+          if ($next -ne $currentVer) {
+            $updated = $buildText -replace "(?m)^(\`$Version = ')\d+\.\d+\.\d+(')", "`${1}$next`$2"
+            [IO.File]::WriteAllText($buildPs1, $updated, [Text.UTF8Encoding]::new($false))
+          }
+
+          ./build.ps1
+          if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed ($LASTEXITCODE)" }
+
+          $setup = Join-Path $PWD 'dist\WPods-Setup.exe'
+          if (-not (Test-Path -LiteralPath $setup) -or (Get-Item -LiteralPath $setup).Length -le 0) {
+            throw 'WPods-Setup.exe missing or empty'
+          }
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = Join-Path $PWD 'dist\SHA256SUMS.txt'
+          [IO.File]::WriteAllText($sums, "$hash  WPods-Setup.exe`n", [Text.UTF8Encoding]::new($false))
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add build.ps1
+          if (-not (git diff --cached --quiet)) {
+            git commit -m "chore(release): $tag [skip actions]"
+          }
+          git tag -a $tag -m "WPods $tag"
+          git push --atomic origin "HEAD:main" "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw 'git push failed' }
+
+          gh release create $tag $setup $sums --title $tag --notes "WPods $tag (GitHub Actions build, unsigned, SHA256SUMS.txt included)."
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          Write-Host "Released $tag ($hash)"
