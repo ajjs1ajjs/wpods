@@ -306,6 +306,7 @@ export type HostToPopup =
 
 export type MainToHost =
   | { type: 'ready'; page: 'main' }
+  | { type: 'exportDiagnostics' }
   | { type: 'connect' | 'cancel' | 'disconnect' | 'reconnect'; id: DeviceId }
   | { type: 'setListeningMode'; mode: ListeningMode }
   | { type: 'setToggle'; name: ToggleName; value: boolean }

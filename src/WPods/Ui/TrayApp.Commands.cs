@@ -208,6 +208,9 @@ internal sealed partial class TrayApp
             case "openSupport":
                 Launch(SupportUrl);
                 break;
+            case "exportDiagnostics":
+                ExportDiagnostics();
+                break;
             case "openAddDevice":
                 // Windows 11 "Add a device" dialog.
                 Launch("ms-settings-connectabledevices:devicediscovery");

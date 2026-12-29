@@ -342,6 +342,12 @@
     "popup.nearbyA11y": "{name} поруч. Під'єднати?",
     "popup.metaLeft": "Л {pct}%",
     "popup.metaRight": "П {pct}%",
-    "popup.metaCase": "Футляр {pct}%"
+    "popup.metaCase": "Футляр {pct}%",
+    "diagnostics.title": "Діагностика",
+    "diagnostics.privacy": "Експорт приховує Bluetooth-адреси, назви пристроїв та ім’я профілю Windows. Налаштування, ключі сполучення й аудіо не додаються.",
+    "diagnostics.export": "Експортувати діагностику…",
+    "diagnostics.saveTitle": "Зберегти журнали діагностики",
+    "diagnostics.saved": "Журнали з прихованими даними збережено.",
+    "diagnostics.failed": "Не вдалося створити архів діагностики."
   }
 }

@@ -342,6 +342,12 @@
     "popup.nearbyA11y": "{name} er i nærheden. Vil du oprette forbindelse?",
     "popup.metaLeft": "V {pct} %",
     "popup.metaRight": "H {pct} %",
-    "popup.metaCase": "Etui {pct} %"
+    "popup.metaCase": "Etui {pct} %",
+    "diagnostics.title": "Diagnostics",
+    "diagnostics.privacy": "The export removes Bluetooth addresses, device names, and Windows profile names. It does not include settings, pairing keys, or audio.",
+    "diagnostics.export": "Export diagnostics…",
+    "diagnostics.saveTitle": "Save diagnostic logs",
+    "diagnostics.saved": "Redacted diagnostic logs were saved.",
+    "diagnostics.failed": "WPods could not create the diagnostic archive."
   }
 }

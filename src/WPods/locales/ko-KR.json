@@ -342,6 +342,12 @@
     "popup.nearbyA11y": "근처에 있는 {name}에 연결하시겠습니까?",
     "popup.metaLeft": "왼쪽 {pct}%",
     "popup.metaRight": "오른쪽 {pct}%",
-    "popup.metaCase": "케이스 {pct}%"
+    "popup.metaCase": "케이스 {pct}%",
+    "diagnostics.title": "Diagnostics",
+    "diagnostics.privacy": "The export removes Bluetooth addresses, device names, and Windows profile names. It does not include settings, pairing keys, or audio.",
+    "diagnostics.export": "Export diagnostics…",
+    "diagnostics.saveTitle": "Save diagnostic logs",
+    "diagnostics.saved": "Redacted diagnostic logs were saved.",
+    "diagnostics.failed": "WPods could not create the diagnostic archive."
   }
 }

@@ -115,6 +115,7 @@ export const createWindowsSettings = (ctx: Ctx): Page => {
   let versionText!: HTMLSpanElement;
   let updateStatus!: HTMLSpanElement;
   let updateBtn!: HTMLButtonElement;
+  let diagnosticsBtn!: HTMLButtonElement;
   const theme = createSegmented<Theme>({
     name: 'theme',
     legend: 'windows.theme',
@@ -243,6 +244,25 @@ export const createWindowsSettings = (ctx: Ctx): Page => {
             </span>
           </div>
           {autoUpdate.row}
+        </div>
+      </section>
+      <section class="wp-group">
+        <h2 class="wp-group__title" l:text="diagnostics.title" />
+        <p class="wp-group__foot" l:text="diagnostics.privacy" />
+        <div class="wp-list">
+          <button
+            type="button"
+            class="wp-row wp-row--nav"
+            ref={diagnosticsBtn}
+            onclick={() => {
+              post({ type: 'exportDiagnostics' });
+            }}
+          >
+            <span class="wp-row__text">
+              <span class="wp-row__title" l:text="diagnostics.export" />
+            </span>
+            <span class="wp-row__end"><Icon name="external" /></span>
+          </button>
         </div>
       </section>
     </div>
