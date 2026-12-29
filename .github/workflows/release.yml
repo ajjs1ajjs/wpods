@@ -53,6 +53,14 @@ jobs:
           path: .build/native/bin
           key: wpods-native-${{ hashFiles('native/**') }}
 
+      - name: Install and lint UI dependencies
+        working-directory: ui
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+          npm run lint
+          if ($LASTEXITCODE -ne 0) { throw 'UI lint failed' }
+
       - name: Bump version, build installer and publish
         shell: pwsh
         env:
@@ -77,6 +85,9 @@ jobs:
             }
           }
           $tag = "v$next"
+          if ([version]$next -le [version]$currentVer) { throw "Version $next must be newer than $currentVer" }
+          git rev-parse -q --verify "refs/tags/$tag" 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "Tag $tag already exists" }
           Write-Host "Releasing $tag"
 
           if ($next -ne $currentVer) {
@@ -96,12 +107,20 @@ jobs:
           [IO.File]::WriteAllText($sums, "$hash  WPods-Setup.exe`n", [Text.UTF8Encoding]::new($false))
 
           git config user.name "github-actions[bot]"
+          if ($LASTEXITCODE -ne 0) { throw 'git config user.name failed' }
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ($LASTEXITCODE -ne 0) { throw 'git config user.email failed' }
           git add build.ps1
-          if (-not (git diff --cached --quiet)) {
+          if ($LASTEXITCODE -ne 0) { throw 'git add failed' }
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 1) {
             git commit -m "chore(release): $tag [skip actions]"
+            if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
+          } elseif ($LASTEXITCODE -ne 0) {
+            throw 'git diff failed'
           }
           git tag -a $tag -m "WPods $tag"
+          if ($LASTEXITCODE -ne 0) { throw 'git tag failed' }
           git push --atomic origin "HEAD:main" "refs/tags/$tag"
           if ($LASTEXITCODE -ne 0) { throw 'git push failed' }
 

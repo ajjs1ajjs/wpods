@@ -72,6 +72,12 @@ if ($Version) {
     }
 }
 $tag = "v$next"
+if (-not $SkipPublish -and [version]$next -le [version]$currentVer) {
+    Fail "Version $next must be newer than $currentVer"
+}
+if ($NotesFile -and -not (Test-Path -LiteralPath $NotesFile -PathType Leaf)) {
+    Fail "NotesFile not found: $NotesFile"
+}
 
 if (-not $SkipPublish) {
     $prev = $ErrorActionPreference
@@ -231,7 +237,7 @@ if ($versionModified) {
 }
 
 if ((Invoke-Native { git tag -a $tag -m "WPods $tag (local build)" }) -ne 0) { Fail "git tag $tag failed" }
-if ((Invoke-Native { git push origin main "refs/tags/$tag" }) -ne 0) { Fail 'git push failed' }
+if ((Invoke-Native { git push --atomic origin main "refs/tags/$tag" }) -ne 0) { Fail 'git push failed' }
 
 if ($NotesFile) {
     if (-not (Test-Path $NotesFile)) { Fail "NotesFile not found: $NotesFile" }
