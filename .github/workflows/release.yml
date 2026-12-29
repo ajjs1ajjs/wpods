@@ -127,3 +127,14 @@ jobs:
           gh release create $tag $setup $sums --title $tag --notes "WPods $tag (GitHub Actions build, unsigned, SHA256SUMS.txt included)."
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
           Write-Host "Released $tag ($hash)"
+
+      - name: Preserve installer for recovery
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wpods-installer
+          path: |
+            dist/WPods-Setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: ignore
+          retention-days: 14

@@ -939,11 +939,12 @@ end;
 
 // A failure keeps the app installed. Until the restart usbip-win2 needs, the service only starts with Windows, as a
 // takeover before it would leave every Bluetooth device without a working adapter.
-procedure InstallService;
+function InstallService: Boolean;
 var
   Code: Integer;
   Params: String;
 begin
+  Result := False;
   WizardForm.StatusLabel.Caption := 'Setting up the Bluetooth adapter...';
   Params := '--install';
   if UsbipJustInstalled or ServiceWaitsForRestart then
@@ -956,7 +957,22 @@ begin
     SuppressibleMsgBox(Format('WPods was installed, but its background service could not be set up (error %d). ' +
       'WPods cannot connect to your AirPods until it is.' + #13#10#13#10 +
       'Run Setup again to retry. Details are in the setup log:' + #13#10 + '%s', [Code, ExpandConstant('{log}')]),
-      mbError, MB_OK, IDOK);
+      mbError, MB_OK, IDOK)
+  else
+    Result := True;
+end;
+
+procedure RecoverBluetooth;
+var
+  Code: Integer;
+begin
+  if not ExecAndLogOutput(ExpandConstant('{app}\WPods.Service.exe'), '--restore-native', '', SW_HIDE,
+    ewWaitUntilTerminated, Code, nil) then
+    Log('Could not start Bluetooth driver recovery: ' + SysErrorMessage(Code))
+  else if Code <> 0 then
+    Log(Format('Bluetooth driver recovery failed with exit code %d', [Code]))
+  else
+    Log('Bluetooth adapter restored to the native driver.');
 end;
 
 // The service reads this value and the app's switch changes it; a silent update keeps the current choice.
@@ -989,7 +1005,11 @@ begin
     // The old service still runs from the renamed files: restart it as the new one.
     StopService;
     RunUpdateSteps;
-    InstallService;
+    if not InstallService then begin
+      StopService;
+      RecoverBluetooth;
+      RaiseException('WPods could not start its service. See the setup log for details.');
+    end;
     if LeavePage <> nil then
       if LeaveTestModeBox.Checked and not TestModeTurnedOff then begin
         WizardForm.StatusLabel.Caption := 'Turning Windows Test Mode off...';

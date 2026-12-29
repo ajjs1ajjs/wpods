@@ -34,6 +34,7 @@ internal sealed class Updater : IDisposable
     private const string AttemptsValue = "UpdateAttempts";  // "version|count"
     private const string RelaunchValue = "RelaunchSessions"; // session ids where the app ran, "1,2"
     private const int MaxAttempts = 3;
+    private const long MaxSetupBytes = 512L * 1024 * 1024;
     // A failed check (e.g. no network yet at Windows start) is retried after RetryDelay.
     private static readonly TimeSpan CheckInterval = TimeSpan.FromHours(5);
     private static readonly TimeSpan RetryDelay = TimeSpan.FromMinutes(5);
@@ -119,7 +120,7 @@ internal sealed class Updater : IDisposable
     /// <summary>Installs a downloaded update when the app starts; the app closes for Setup and is reopened.</summary>
     public void AppStarted()
     {
-        if (Staged() is { } staged && staged.Version > Current && AttemptsFor(staged.Version) < MaxAttempts)
+        if (Auto && Staged() is { } staged && staged.Version > Current && AttemptsFor(staged.Version) < MaxAttempts)
         {
             Log.Info("update", $"the app started with {staged.Version} downloaded: installing it now");
             UpdateNow();
@@ -147,6 +148,10 @@ internal sealed class Updater : IDisposable
             Log.Info("update", $"{staged.Version} is installed; removing the staged copy");
             ClearStaged();
             ThreadPool.QueueUserWorkItem(_ => RemoveAfterSetup());
+            return false;
+        }
+        if (!Auto)
+        {
             return false;
         }
         if (AttemptsFor(staged.Version) >= MaxAttempts)
@@ -238,7 +243,7 @@ internal sealed class Updater : IDisposable
                 SetupFailed();
             }
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or UnauthorizedAccessException
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException or UnauthorizedAccessException
             or JsonException or KeyNotFoundException or InvalidOperationException)
         {
             Log.Warn("update", $"failed: {e.GetType().Name}: {e.Message}; next try in {RetryDelay.TotalMinutes:0} minutes");
@@ -356,18 +361,46 @@ internal sealed class Updater : IDisposable
         string expected = digest["sha256:".Length..].ToUpperInvariant();
         PrepareFolder();
         string file = Path.Combine(Folder, $"WPods-Setup-{version}.exe");
-        using (HttpResponseMessage response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
+        string temporary = file + ".download";
+        try
         {
-            response.EnsureSuccessStatusCode();
-            await using FileStream target = new(file, FileMode.Create, FileAccess.Write, FileShare.None);
-            await response.Content.CopyToAsync(target).ConfigureAwait(false);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+            using (HttpResponseMessage response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false))
+            {
+                response.EnsureSuccessStatusCode();
+                if (response.Content.Headers.ContentLength > MaxSetupBytes)
+                {
+                    throw new IOException("Update exceeds the size limit");
+                }
+                await using FileStream target = new(temporary, FileMode.Create, FileAccess.Write, FileShare.None);
+                await using Stream source = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+                byte[] buffer = new byte[81920];
+                long total = 0;
+                int read;
+                while ((read = await source.ReadAsync(buffer, timeout.Token).ConfigureAwait(false)) != 0)
+                {
+                    total += read;
+                    if (total > MaxSetupBytes)
+                    {
+                        throw new IOException("Update exceeds the size limit");
+                    }
+                    await target.WriteAsync(buffer.AsMemory(0, read), timeout.Token).ConfigureAwait(false);
+                }
+            }
+            if (Hash(temporary) != expected)
+            {
+                Log.Warn("update", $"download of {version} does not match its digest");
+                SetError("D2");
+                return null;
+            }
+            File.Move(temporary, file, overwrite: true);
         }
-        if (Hash(file) != expected)
+        finally
         {
-            Log.Warn("update", $"download of {version} does not match its digest");
-            File.Delete(file);
-            SetError("D2");
-            return null;
+            if (File.Exists(temporary))
+            {
+                File.Delete(temporary);
+            }
         }
         using (RegistryKey key = Registry.LocalMachine.CreateSubKey(RadioDriver.StateKey))
         {

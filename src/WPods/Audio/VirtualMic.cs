@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Channels;
 using WPods.Core;
 using Timer = System.Threading.Timer;
 
@@ -27,8 +28,8 @@ internal sealed class VirtualMic
     private readonly Action<CaptureState> _stateChanged;
     private readonly Lock _lock = new();
     private readonly Timer _reopen;
-    private readonly byte[] _pcmMessage = new byte[1 + 8 + MaxPcmBytes];
     private NamedPipeClientStream? _pipe;
+    private Channel<byte[]>? _outgoing;
     // The 0x10 message of the pair the mic is for, sent on every (re)connect.
     private byte[]? _device;
     private CaptureState? _state;
@@ -38,7 +39,6 @@ internal sealed class VirtualMic
     {
         _stateChanged = stateChanged;
         _reopen = new Timer(static s => ((VirtualMic)s!).Connect(), this, Timeout.Infinite, Timeout.Infinite);
-        _pcmMessage[0] = ServicePipes.MicPcm;
     }
 
     /// <summary>Opens the pipe on the thread pool; returns at once.</summary>
@@ -64,9 +64,12 @@ internal sealed class VirtualMic
             }
             Log.Info("vmic", $"device {Mac.Format(address)} \"{name}\"{(hdVoice ? " (HD voice)" : "")}");
             _device = message;
-            if (_pipe is { } pipe)
+            if (_pipe is not null)
             {
-                SendLocked(pipe, message, "device");
+                if (_outgoing?.Writer.TryWrite(message) != true)
+                {
+                    CloseLocked();
+                }
             }
         }
     }
@@ -82,14 +85,20 @@ internal sealed class VirtualMic
     {
         lock (_lock)
         {
-            if (_pipe is not { } pipe)
+            if (_pipe is null || _outgoing is null)
             {
                 return;
             }
             ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(pcm);
-            BinaryPrimitives.WriteInt64LittleEndian(_pcmMessage.AsSpan(1), position);
-            bytes.CopyTo(_pcmMessage.AsSpan(9));
-            SendLocked(pipe, _pcmMessage.AsSpan(0, 9 + bytes.Length), "PCM");
+            if (bytes.Length > MaxPcmBytes)
+            {
+                throw new ArgumentOutOfRangeException(nameof(pcm));
+            }
+            byte[] message = new byte[9 + bytes.Length];
+            message[0] = ServicePipes.MicPcm;
+            BinaryPrimitives.WriteInt64LittleEndian(message.AsSpan(1), position);
+            bytes.CopyTo(message.AsSpan(9));
+            _outgoing.Writer.TryWrite(message); // Drop audio when the service cannot keep up.
         }
     }
 
@@ -108,15 +117,17 @@ internal sealed class VirtualMic
             }
             Log.Info("vmic", "opened");
             _pipe = pipe;
+            var outgoing = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(8)
+            {
+                SingleReader = true,
+                FullMode = BoundedChannelFullMode.Wait,
+            });
+            _outgoing = outgoing;
             if (_device is { } device)
             {
-                SendLocked(pipe, device, "device");
+                outgoing.Writer.TryWrite(device);
             }
-            if (_pipe != pipe)
-            {
-                // The device write failed and closed it.
-                return;
-            }
+            _ = SendAsync(pipe, outgoing.Reader);
         }
         _ = ReadLoopAsync(pipe);
     }
@@ -167,16 +178,26 @@ internal sealed class VirtualMic
         }
     }
 
-    private void SendLocked(NamedPipeClientStream pipe, ReadOnlySpan<byte> message, string what)
+    private async Task SendAsync(NamedPipeClientStream pipe, ChannelReader<byte[]> messages)
     {
         try
         {
-            pipe.Write(message);
+            await foreach (byte[] message in messages.ReadAllAsync().ConfigureAwait(false))
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await pipe.WriteAsync(message, timeout.Token).ConfigureAwait(false);
+            }
         }
-        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException)
+        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
         {
-            Log.Warn("vmic", $"{what} write failed: 0x{e.HResult:X8} {e.Message}; closing");
-            CloseLocked();
+            Log.Warn("vmic", $"write failed: 0x{e.HResult:X8} {e.Message}; closing");
+            lock (_lock)
+            {
+                if (_pipe == pipe)
+                {
+                    CloseLocked();
+                }
+            }
         }
     }
 
@@ -185,6 +206,8 @@ internal sealed class VirtualMic
     {
         _pipe!.Dispose();
         _pipe = null;
+        _outgoing?.Writer.TryComplete();
+        _outgoing = null;
         ScheduleReopenLocked();
         SetStateLocked(CaptureState.Unavailable);
     }

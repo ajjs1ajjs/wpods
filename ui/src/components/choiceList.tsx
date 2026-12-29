@@ -26,6 +26,28 @@ export const Choice = (
       role={role}
       aria-checked="false"
       onclick={onclick}
+      onkeydown={(event) => {
+        if (role !== 'radio') {
+          return;
+        }
+        const direction = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1
+          : event.key === 'ArrowUp' || event.key === 'ArrowLeft' ? -1 : 0;
+        if (!direction) {
+          return;
+        }
+        const current = event.currentTarget as HTMLButtonElement;
+        const rows = Array.from(current.parentElement?.children ?? []).filter(
+          (element): element is HTMLButtonElement => element instanceof HTMLButtonElement
+            && element.getAttribute('role') === 'radio' && !element.disabled && !element.hidden,
+        );
+        if (rows.length === 0) {
+          return;
+        }
+        event.preventDefault();
+        const next = rows[(rows.indexOf(current) + direction + rows.length) % rows.length];
+        next.focus();
+        next.click();
+      }}
     >
       <span class="wp-row__text">
         <span class="wp-row__title">{title}</span>

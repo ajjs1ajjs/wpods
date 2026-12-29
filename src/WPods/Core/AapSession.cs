@@ -723,9 +723,12 @@ public sealed class AapSession : IAsyncDisposable
                 _audioWindowStart = Environment.TickCount64;
             }
         }
-        else if (opcode == 0x31)
+        else if (opcode is 0x17 or 0x31)
         {
-            Log.Info("aap", $"RX 0x31 keys reply, {packet.Length} bytes (content not logged)");
+            if (opcode == 0x31)
+            {
+                Log.Info("aap", $"RX 0x31 keys reply, {packet.Length} bytes (content not logged)");
+            }
         }
         else if (!_lastInbound.TryGetValue(opcode, out byte[]? last) || !packet.SequenceEqual(last))
         {

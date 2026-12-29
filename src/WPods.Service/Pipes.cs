@@ -3,6 +3,7 @@ using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using System.Threading.Channels;
 
 namespace WPods.Service;
 
@@ -93,6 +94,57 @@ internal static class Pipes
                     await pipe.DisposeAsync().ConfigureAwait(false);
                 }
             }, CancellationToken.None);
+        }
+    }
+}
+
+// Serializes writes without blocking the caller. A stalled client is disconnected rather than delaying the service.
+internal sealed class PipeSender
+{
+    private readonly NamedPipeServerStream _pipe;
+    private readonly Channel<byte[]> _messages = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
+    {
+        SingleReader = true,
+        FullMode = BoundedChannelFullMode.Wait,
+    });
+
+    public PipeSender(NamedPipeServerStream pipe)
+    {
+        _pipe = pipe;
+        _ = SendAsync();
+    }
+
+    public void Send(byte[] message)
+    {
+        if (!_messages.Writer.TryWrite(message))
+        {
+            Close();
+        }
+    }
+
+    public void Close()
+    {
+        _messages.Writer.TryComplete();
+        _pipe.Dispose();
+    }
+
+    private async Task SendAsync()
+    {
+        try
+        {
+            await foreach (byte[] message in _messages.Reader.ReadAllAsync().ConfigureAwait(false))
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await _pipe.WriteAsync(message, timeout.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
+        {
+            Log.Info("pipe", $"client write ended: {e.Message}");
+        }
+        finally
+        {
+            Close();
         }
     }
 }
@@ -212,7 +264,7 @@ internal sealed class AapPipeServer(HciProxy hci)
 internal sealed class MicPipeServer(Engine engine)
 {
     private readonly Lock _lock = new();
-    private NamedPipeServerStream? _client;
+    private PipeSender? _client;
 
     public Task RunAsync(CancellationToken stop) => Pipes.AcceptAsync(Protocol.MicPipe, 1, p => ServeAsync(p, stop), stop);
 
@@ -223,29 +275,18 @@ internal sealed class MicPipeServer(Engine engine)
         {
             if (_client is { } c)
             {
-                TrySend(c, capturing);
+                c.Send([Protocol.MicCapture, capturing ? (byte)1 : (byte)0]);
             }
-        }
-    }
-
-    private static void TrySend(NamedPipeServerStream pipe, bool capturing)
-    {
-        try
-        {
-            pipe.Write([Protocol.MicCapture, capturing ? (byte)1 : (byte)0]);
-        }
-        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException)
-        {
-            // The read loop sees the closed pipe.
         }
     }
 
     private async Task ServeAsync(NamedPipeServerStream pipe, CancellationToken stop)
     {
+        var sender = new PipeSender(pipe);
         lock (_lock)
         {
-            _client = pipe;
-            TrySend(pipe, engine.MicCapturing);
+            _client = sender;
+            sender.Send([Protocol.MicCapture, engine.MicCapturing ? (byte)1 : (byte)0]);
         }
         Log.Info("mic", "app connected");
         try
@@ -273,11 +314,12 @@ internal sealed class MicPipeServer(Engine engine)
         {
             lock (_lock)
             {
-                if (_client == pipe)
+                if (_client == sender)
                 {
                     _client = null;
                 }
             }
+            sender.Close();
             Log.Info("mic", "app disconnected");
         }
     }
@@ -287,7 +329,7 @@ internal sealed class MicPipeServer(Engine engine)
 internal sealed class StatusPipeServer(Engine engine)
 {
     private readonly Lock _lock = new();
-    private readonly List<NamedPipeServerStream> _clients = [];
+    private readonly List<PipeSender> _clients = [];
 
     public Task RunAsync(CancellationToken stop) => Pipes.AcceptAsync(Protocol.StatusPipe, NamedPipeServerStream.MaxAllowedServerInstances, p => ServeAsync(p, stop), stop);
 
@@ -299,9 +341,9 @@ internal sealed class StatusPipeServer(Engine engine)
     {
         lock (_lock)
         {
-            foreach (NamedPipeServerStream c in _clients)
+            foreach (PipeSender c in _clients)
             {
-                TrySend(c, m);
+                c.Send(m);
             }
         }
     }
@@ -326,26 +368,15 @@ internal sealed class StatusPipeServer(Engine engine)
         return m;
     }
 
-    private static void TrySend(NamedPipeServerStream pipe, byte[] m)
-    {
-        try
-        {
-            pipe.Write(m);
-        }
-        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException)
-        {
-            // The read loop sees the closed pipe.
-        }
-    }
-
     private async Task ServeAsync(NamedPipeServerStream pipe, CancellationToken stop)
     {
+        var sender = new PipeSender(pipe);
         lock (_lock)
         {
-            _clients.Add(pipe);
+            _clients.Add(sender);
             (ServiceState state, string detail) = engine.State;
-            TrySend(pipe, Message(state, detail));
-            TrySend(pipe, UpdateMessage());
+            sender.Send(Message(state, detail));
+            sender.Send(UpdateMessage());
         }
         try
         {
@@ -384,8 +415,9 @@ internal sealed class StatusPipeServer(Engine engine)
         {
             lock (_lock)
             {
-                _clients.Remove(pipe);
+                _clients.Remove(sender);
             }
+            sender.Close();
         }
     }
 }

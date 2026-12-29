@@ -1,0 +1,45 @@
+name: Recover release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag, for example v0.4.6
+        type: string
+        required: true
+      run_id:
+        description: Release workflow run containing the installer artifact
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Verify and publish installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_RUN: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$RELEASE_RUN" =~ ^[0-9]+$ ]]
+          run_head=$(gh run view "$RELEASE_RUN" --json headSha --jq .headSha)
+          run_workflow=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RELEASE_RUN}" --jq .path)
+          [[ "$run_workflow" == '.github/workflows/release.yml' ]]
+          tag_commit=$(git rev-list -n 1 "refs/tags/$RELEASE_TAG")
+          [[ "$(git rev-parse "$tag_commit^")" == "$run_head" ]]
+          [[ "$(git show "$tag_commit:build.ps1" | sed -n "s/^\$Version = '\([^']*\)'.*/\1/p")" == "${RELEASE_TAG#v}" ]]
+          gh run download "$RELEASE_RUN" -n wpods-installer -D recovered
+          cd recovered
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" WPods-Setup.exe SHA256SUMS.txt --verify-tag --title "$RELEASE_TAG" --notes "WPods $RELEASE_TAG (GitHub Actions build, unsigned, SHA256SUMS.txt included)."
