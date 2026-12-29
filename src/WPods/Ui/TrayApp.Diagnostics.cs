@@ -11,7 +11,13 @@ internal sealed partial class TrayApp
         @"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b|\b[0-9a-f]{12}\b",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex QuotedDeviceName = new(
-        "(?i)(\\b(?:device|pair|headset|AirPods)\\s+)(?:\\\"[^\\\"\\r\\n]*\\\"|'[^'\\r\\n]*')",
+        "(?i)(\\b(?:device|pair|headset)\\b[^\\\"\\r\\n]{0,96})(?:\\\"[^\\\"\\r\\n]*\\\"|'[^'\\r\\n]*')",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex NearbyModelName = new(
+        @"(?i)(\boffer\s+[^\r\n]*?\bcreated\s+\()[^)\r\n]+(\))",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex MixerDeviceId = new(
+        @"(?i)(\b(?:picked|unpicked|forgot|source)\s+)[^\r\n]+?(?=:\s|$)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex UserProfilePath = new(
         @"(?i)(?<=\\Users\\)[^\\\s]+",
@@ -59,8 +65,10 @@ internal sealed partial class TrayApp
         foreach (string file in Directory.Exists(folder) ? Directory.GetFiles(folder, "*.log") : [])
         {
             string text = File.ReadAllText(file);
-            text = BluetoothAddress.Replace(text, "[Bluetooth address]");
             text = QuotedDeviceName.Replace(text, "$1\"[device name]\"");
+            text = NearbyModelName.Replace(text, "$1[device name]$2");
+            text = MixerDeviceId.Replace(text, "$1[device]");
+            text = BluetoothAddress.Replace(text, "[Bluetooth address]");
             text = UserProfilePath.Replace(text, "[user]");
             var entry = archive.CreateEntry($"{source}/{Path.GetFileName(file)}", CompressionLevel.Optimal);
             using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(false));
